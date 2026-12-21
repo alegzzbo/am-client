@@ -1,0 +1,9 @@
+{
+  "$schema": "https://gen.tauri.app/config/2",
+  "identifier": "default",
+  "description": "Default capability for the main application window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

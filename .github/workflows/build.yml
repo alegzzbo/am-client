@@ -1,0 +1,120 @@
+name: Windows
+
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: rustup default stable
+      - run: rustup component add clippy
+      - run: cargo check --locked
+        working-directory: src-tauri
+      - run: cargo clippy --locked -- -D warnings
+        working-directory: src-tauri
+      - run: cargo test --locked
+        working-directory: src-tauri
+
+  package:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Validate release version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or "v$version" -ne $env:GITHUB_REF_NAME) { throw 'Tag and package version must match' }
+          if ((Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -ne $version) { throw 'Tauri version mismatch' }
+          if ((Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable).version -ne $version) { throw 'npm lock version mismatch' }
+          if ((Get-Content src-tauri/Cargo.toml) -notcontains ('version = "' + $version + '"')) { throw 'Cargo version mismatch' }
+      - run: rustup default stable
+      - run: npm ci
+      - name: Build Windows x64 installer and sign for Tauri Updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing update signing key' }
+          npm run tauri -- build --ci --bundles nsis
+      - name: Prepare release files
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $root = 'src-tauri/target/release'
+          $installers = @(Get-ChildItem "$root/bundle/nsis/*-setup.exe")
+          if ($installers.Count -ne 1) { throw 'Expected one NSIS setup' }
+          $installer = $installers[0].FullName
+          $name = "AM-Client-$version-x64-setup.exe"
+          New-Item -ItemType Directory -Path release | Out-Null
+          Copy-Item -LiteralPath $installer -Destination "release/$name"
+          Copy-Item -LiteralPath "$installer.sig" -Destination "release/$name.sig"
+          $signature = (Get-Content "release/$name.sig" -Raw).Trim()
+          if (-not $signature) { throw 'Missing update signature' }
+          $portable = @("$root/am-client.exe")
+          if (Test-Path "$root/WebView2Loader.dll") { $portable += "$root/WebView2Loader.dll" }
+          Compress-Archive -LiteralPath $portable -DestinationPath "release/AM-Client-$version-x64-portable.zip"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name"
+          @{
+            version = $version
+            pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = @{ 'windows-x86_64' = @{ signature = $signature; url = $url } }
+          } | ConvertTo-Json -Depth 5 | Set-Content release/latest.json -Encoding utf8NoBOM
+          Get-ChildItem release -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            $_.Hash.ToLowerInvariant() + '  ' + (Split-Path $_.Path -Leaf)
+          } | Set-Content release/SHA256SUMS.txt -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [checks, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: release
+      - name: Verify and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --title "AM Client ${GITHUB_REF_NAME}" --generate-notes

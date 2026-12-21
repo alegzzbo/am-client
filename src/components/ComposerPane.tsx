@@ -1,0 +1,875 @@
+import { useEffect, useRef, useState } from "react";
+import { EditorContent, Node as TiptapNode, useEditor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import { formatCommandError } from "../lib/tauriApi";
+import { senderAddress } from "../lib/mailboxView";
+import {
+  Bold,
+  Clock,
+  Code,
+  FileText,
+  Italic,
+  List,
+  ListOrdered,
+  Paperclip,
+  PenTool,
+  Quote,
+  Redo2,
+  Send,
+  Strikethrough,
+  Undo2,
+  X,
+} from "lucide-react";
+
+import {
+  extractCurrentRecipientToken,
+  extractEmailAddress,
+  extractSenderDisplay,
+  formatBytes,
+  parseRecipientInput,
+  uniqueRecipients,
+  replaceLastRecipientToken,
+} from "../lib/searchUtils";
+import {
+  applySignatureToDraftHtml,
+  renderTemplateHtml,
+  renderTemplateText,
+} from "../lib/templateUtils";
+import type {
+  Account,
+  ComposerDraft,
+  ContactSuggestion,
+  OutgoingAttachment,
+  ReplyTemplate,
+  SaveDraftRequest,
+  SendEmailRequest,
+  Signature,
+} from "../types/mail";
+
+interface ComposerPaneProps {
+  account: Account;
+  draft: ComposerDraft;
+  templates: ReplyTemplate[];
+  signatures: Signature[];
+  contactSuggestions: ContactSuggestion[];
+  isSending: boolean;
+  onUpdateDraft: (patch: Partial<ComposerDraft>) => void;
+  onSaveDraft: (req: SaveDraftRequest) => Promise<string | null>;
+  onSend: (req: SendEmailRequest) => Promise<void>;
+  onOpenTemplatesManager: () => void;
+  onOpenSignaturesManager: (insert: (signature: Signature) => void) => void;
+  onClose: () => void;
+}
+
+// Preserve the boundary when Tiptap serializes edits, so a signature can be replaced.
+const MailSignature = TiptapNode.create({
+  name: "mailSignature",
+  group: "block",
+  content: "block+",
+  isolating: true,
+  parseHTML: () => [{ tag: 'div[data-am-signature="true"]' }],
+  renderHTML: () => ["div", { "data-am-signature": "true" }, 0],
+});
+
+export function ComposerPane({
+  account,
+  draft,
+  templates,
+  signatures,
+  contactSuggestions,
+  isSending,
+  onUpdateDraft,
+  onSaveDraft,
+  onSend,
+  onOpenTemplatesManager,
+  onOpenSignaturesManager,
+  onClose,
+}: ComposerPaneProps) {
+  const [showCcBcc, setShowCcBcc] = useState(
+    draft.cc.trim().length > 0 || draft.bcc.trim().length > 0,
+  );
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
+  const [showTemplateMenu, setShowTemplateMenu] = useState(false);
+  const [showSignatureMenu, setShowSignatureMenu] = useState(false);
+  const [requestReadReceipt, setRequestReadReceipt] = useState(false);
+  const [showSendLater, setShowSendLater] = useState(false);
+  const [sendLaterInput, setSendLaterInput] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const editor = useEditor({
+    // Create only after React commits the lazy pane. A suspended render can be discarded.
+    immediatelyRender: false,
+    autofocus: draft.mode === "reply" ? "start" : false,
+    extensions: [StarterKit, MailSignature],
+    content: draft.html || "<p></p>",
+    onUpdate: ({ editor: instance }) => {
+      onUpdateDraft({ html: instance.getHTML() });
+    },
+  });
+
+  const insertSignature = (signature: Signature | null) => {
+    if (!editor || editor.isDestroyed) return;
+    editor.commands.setContent(applySignatureToDraftHtml(editor.getHTML(), signature));
+    setShowSignatureMenu(false);
+  };
+
+  // Debounced auto-save draft into local SQLite.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || isSending) return;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    const hasContent =
+      draft.to.trim().length > 0 ||
+      draft.subject.trim().length > 0 ||
+      (editor?.getText().trim().length ?? 0) > 0;
+    if (!hasContent) return;
+
+    saveTimerRef.current = setTimeout(() => {
+      if (editor.isDestroyed) return;
+      void onSaveDraft({
+        account_id: account.id,
+        draft_id: draft.draftId,
+        to: parseRecipientInput(draft.to),
+        cc: parseRecipientInput(draft.cc),
+        in_reply_to: draft.inReplyTo,
+        references: draft.references,
+        subject: draft.subject,
+        text_plain: editor?.getText() ?? "",
+        text_html: editor?.getHTML() ?? draft.html,
+      }).then((savedId) => {
+        if (editor.isDestroyed) return;
+        if (savedId && savedId !== draft.draftId) {
+          onUpdateDraft({ draftId: savedId });
+        }
+        if (savedId) {
+          setDraftSavedAt(
+            new Date().toLocaleTimeString("ru-RU", {
+              hour: "2-digit",
+              minute: "2-digit",
+            }),
+          );
+        }
+      });
+    }, 1500);
+
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, isSending, draft.to, draft.cc, draft.subject, draft.html]);
+
+  const handleAttachFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const loaded: OutgoingAttachment[] = [];
+    for (const file of Array.from(files)) {
+      const buf = await file.arrayBuffer();
+      loaded.push({
+        filename: file.name,
+        content_type: file.type || "application/octet-stream",
+        data: Array.from(new Uint8Array(buf)),
+      });
+    }
+    setAttachments((prev) => [...prev, ...loaded]);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handleSubmit = async (
+    e?: React.FormEvent,
+    scheduledSendAtTs?: number | null,
+  ) => {
+    e?.preventDefault();
+    if (!editor || editor.isDestroyed || isSending) return;
+    setError(null);
+
+    const { to, cc, bcc } = uniqueRecipients(draft.to, draft.cc, draft.bcc);
+
+    if (to.length === 0 && cc.length === 0 && bcc.length === 0) {
+      setError("Укажите хотя бы одного получателя в поле «Кому».");
+      return;
+    }
+
+    const fromFormatted = senderAddress(account.email, account.display_name);
+
+    try {
+      await onSend({
+        account_id: account.id,
+        draft_message_id: draft.draftId,
+        attached_message_id: draft.attachedMessage?.id ?? null,
+        send_at_ts: scheduledSendAtTs ?? null,
+        email: {
+          from: fromFormatted,
+          to,
+          cc,
+          bcc,
+          reply_to: null,
+          in_reply_to: draft.inReplyTo,
+          references: draft.references,
+          subject: draft.subject.trim() || "(Без темы)",
+          text_plain: editor?.getText() ?? "",
+          text_html: editor?.getHTML() ?? draft.html,
+          attachments,
+          read_receipt_to: requestReadReceipt ? account.email : null,
+        },
+      });
+    } catch (err) {
+      setError(formatCommandError(err));
+    }
+  };
+
+  const modeTitle =
+    draft.mode === "reply"
+      ? "Ответ на письмо"
+      : draft.mode === "forward"
+        ? "Пересылка письма"
+        : "Новое письмо";
+
+  return (
+    <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
+      <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-4 py-2.5">
+        <div className="flex items-center gap-3">
+          <h2 className="text-sm font-semibold text-slate-100">{modeTitle}</h2>
+          <span className="text-xs text-slate-400">от {account.email}</span>
+          {draftSavedAt && (
+            <span className="text-[11px] text-slate-500">
+              Черновик сохранён в {draftSavedAt}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Закрыть редактор"
+          className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </header>
+
+      <form
+        onSubmit={handleSubmit}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+            e.preventDefault();
+            void handleSubmit();
+          }
+        }}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {/* Envelope fields */}
+        <div className="space-y-2 border-b border-slate-800 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2">
+            <label htmlFor="compose-to" className="w-16 shrink-0 text-slate-400">
+              Кому:
+            </label>
+            <RecipientAutocompleteInput
+              id="compose-to"
+              value={draft.to}
+              placeholder="user@example.com, team@company.ru"
+              suggestions={contactSuggestions}
+              onChange={(val) => {
+                setError(null);
+                onUpdateDraft({ to: val });
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => setShowCcBcc((v) => !v)}
+              className="rounded px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            >
+              {showCcBcc ? "Скрыть Копию" : "Копия / Скрытая"}
+            </button>
+          </div>
+
+          {showCcBcc && (
+            <>
+              <div className="flex items-center gap-2">
+                <label htmlFor="compose-cc" className="w-16 shrink-0 text-slate-400">
+                  Копия:
+                </label>
+                <RecipientAutocompleteInput
+                  id="compose-cc"
+                  value={draft.cc}
+                  placeholder="cc@example.com"
+                  suggestions={contactSuggestions}
+                  onChange={(val) => onUpdateDraft({ cc: val })}
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <label htmlFor="compose-bcc" className="w-16 shrink-0 text-slate-400">
+                  Скрытая:
+                </label>
+                <RecipientAutocompleteInput
+                  id="compose-bcc"
+                  value={draft.bcc}
+                  placeholder="bcc@example.com"
+                  suggestions={contactSuggestions}
+                  onChange={(val) => onUpdateDraft({ bcc: val })}
+                />
+              </div>
+            </>
+          )}
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="compose-subject" className="w-16 shrink-0 text-slate-400">
+              Тема:
+            </label>
+            <input
+              id="compose-subject"
+              type="text"
+              value={draft.subject}
+              onChange={(e) => onUpdateDraft({ subject: e.target.value })}
+              placeholder="Тема письма"
+              className="flex-1 rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* TipTap Formatting Toolbar */}
+        <div
+          className="flex flex-wrap items-center gap-1 border-b border-slate-800 bg-slate-900/40 px-4 py-1.5"
+          role="toolbar"
+          aria-label="Форматирование текста"
+        >
+          <ToolbarBtn
+            label="Жирный"
+            active={editor?.isActive("bold")}
+            onClick={() => editor?.chain().focus().toggleBold().run()}
+          >
+            <Bold className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Курсив"
+            active={editor?.isActive("italic")}
+            onClick={() => editor?.chain().focus().toggleItalic().run()}
+          >
+            <Italic className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Зачеркнутый"
+            active={editor?.isActive("strike")}
+            onClick={() => editor?.chain().focus().toggleStrike().run()}
+          >
+            <Strikethrough className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Код"
+            active={editor?.isActive("code")}
+            onClick={() => editor?.chain().focus().toggleCode().run()}
+          >
+            <Code className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+
+          <div className="mx-1 h-4 w-px bg-slate-800" aria-hidden="true" />
+
+          <ToolbarBtn
+            label="Маркированный список"
+            active={editor?.isActive("bulletList")}
+            onClick={() => editor?.chain().focus().toggleBulletList().run()}
+          >
+            <List className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Нумерованный список"
+            active={editor?.isActive("orderedList")}
+            onClick={() => editor?.chain().focus().toggleOrderedList().run()}
+          >
+            <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Цитата"
+            active={editor?.isActive("blockquote")}
+            onClick={() => editor?.chain().focus().toggleBlockquote().run()}
+          >
+            <Quote className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+
+          <div className="mx-1 h-4 w-px bg-slate-800" aria-hidden="true" />
+
+          <ToolbarBtn
+            label="Отменить"
+            onClick={() => editor?.chain().focus().undo().run()}
+          >
+            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+          <ToolbarBtn
+            label="Повторить"
+            onClick={() => editor?.chain().focus().redo().run()}
+          >
+            <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </ToolbarBtn>
+
+          <div className="mx-1 h-4 w-px bg-slate-800" aria-hidden="true" />
+
+          {/* Reply Templates Dropdown (SPEC.md §11) */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowTemplateMenu((v) => !v);
+                setShowSignatureMenu(false);
+              }}
+              aria-expanded={showTemplateMenu}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Шаблон</span>
+            </button>
+            {showTemplateMenu && (
+              <div className="absolute top-full left-0 z-30 mt-1 w-60 rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl">
+                {templates.length === 0 ? (
+                  <p className="px-2 py-1.5 text-[11px] text-slate-500">
+                    Нет сохранённых шаблонов
+                  </p>
+                ) : (
+                  templates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        const { to, cc } = uniqueRecipients(
+                          [draft.to, tpl.to_recipients].join(";"),
+                          [draft.cc, tpl.cc_recipients].join(";"),
+                        );
+                        onUpdateDraft({ to: to.join("; "), cc: cc.join("; ") });
+                        if (cc.length) setShowCcBcc(true);
+                        const firstTo = to[0] ?? cc[0] ?? "";
+                        const ctx = {
+                          name: extractSenderDisplay(firstTo) || "коллега",
+                          email: extractEmailAddress(firstTo) || firstTo,
+                          subject: draft.subject,
+                          accountName: account.display_name || account.email,
+                          accountEmail: account.email,
+                          date: new Date().toLocaleDateString("ru-RU"),
+                        };
+                        const renderedHtml = renderTemplateHtml(
+                          tpl.body_html,
+                          tpl.body_plain,
+                          ctx,
+                        );
+                        if (editor) {
+                          editor.chain().focus().insertContent(renderedHtml).run();
+                          onUpdateDraft({ html: editor.getHTML() });
+                        } else {
+                          onUpdateDraft({ html: `${renderedHtml}${draft.html}` });
+                        }
+                        if (tpl.subject_prefix && !draft.subject.trim()) {
+                          onUpdateDraft({
+                            subject: renderTemplateText(tpl.subject_prefix, ctx),
+                          });
+                        }
+                        setShowTemplateMenu(false);
+                      }}
+                      className="flex w-full flex-col rounded px-2 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
+                    >
+                      <span className="truncate font-medium">{tpl.name}</span>
+                      {tpl.to_recipients && <span className="w-full truncate text-blue-300">Кому: {tpl.to_recipients}</span>}
+                      {tpl.cc_recipients && <span className="w-full truncate text-blue-300">Копия: {tpl.cc_recipients}</span>}
+                      <span className="truncate text-[10px] text-slate-400">
+                        {tpl.body_plain}
+                      </span>
+                    </button>
+                  ))
+                )}
+                <div className="mt-1 border-t border-slate-800 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTemplateMenu(false);
+                      onOpenTemplatesManager();
+                    }}
+                    className="flex w-full rounded px-2 py-1 text-left text-[11px] text-blue-400 hover:bg-slate-800"
+                  >
+                    Управление шаблонами...
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Signatures Dropdown (SPEC.md §12) */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (!signatures.length) onOpenSignaturesManager(insertSignature);
+                else setShowSignatureMenu((v) => !v);
+                setShowTemplateMenu(false);
+              }}
+              aria-expanded={showSignatureMenu}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <PenTool className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Подпись</span>
+            </button>
+            {showSignatureMenu && (
+              <div className="absolute top-full left-0 z-30 mt-1 w-56 rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl">
+                {signatures.map((sig) => (
+                  <button
+                    key={sig.id}
+                    type="button"
+                    onClick={() => insertSignature(sig)}
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    <span className="truncate">{sig.name}</span>
+                  </button>
+                ))}
+                {signatures.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => insertSignature(null)}
+                    className="flex w-full rounded px-2 py-1.5 text-left text-xs text-slate-400 hover:bg-slate-800"
+                  >
+                    Без подписи
+                  </button>
+                )}
+                <div className="mt-1 border-t border-slate-800 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSignatureMenu(false);
+                      onOpenSignaturesManager(insertSignature);
+                    }}
+                    className="flex w-full rounded px-2 py-1 text-left text-[11px] text-blue-400 hover:bg-slate-800"
+                  >
+                    Настроить подписи...
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="ml-auto">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              onChange={(e) => void handleAttachFiles(e.target.files)}
+              className="sr-only"
+              id="compose-attachments-input"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Прикрепить</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Attached Files List */}
+        {(draft.attachedMessage || attachments.length > 0) && (
+          <div className="flex flex-wrap gap-1.5 border-b border-slate-800 bg-slate-900/30 px-4 py-2">
+            {draft.attachedMessage && (
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-blue-800 bg-blue-950/50 px-2 py-1 text-xs text-blue-200">
+                <Paperclip className="h-3 w-3" />
+                <span className="max-w-80 truncate" title={draft.attachedMessage.subject}>
+                  {draft.attachedMessage.subject || "Письмо"}
+                </span>
+                <span>.eml</span>
+                <button type="button" aria-label="Убрать вложенное письмо"
+                  onClick={() => onUpdateDraft({ attachedMessage: undefined })}
+                  className="hover:text-rose-400">
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+            {attachments.map((att, idx) => (
+              <span
+                key={`${att.filename}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+              >
+                <span className="max-w-[180px] truncate">{att.filename}</span>
+                <span className="text-[11px] text-slate-400">
+                  {formatBytes(att.data.length)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAttachments((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  aria-label={`Удалить вложение ${att.filename}`}
+                  className="text-slate-400 hover:text-rose-400"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* TipTap Rich Text Body */}
+        <div className="tiptap-editor flex-1 overflow-y-auto bg-slate-950">
+          <EditorContent editor={editor} />
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="border-t border-rose-500/30 bg-rose-950/60 px-4 py-2 text-xs text-rose-200"
+          >
+            {error}
+          </div>
+        )}
+
+        {/* Footer Submit Bar */}
+        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-slate-900/70 px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer hover:text-slate-200">
+              <input
+                type="checkbox"
+                checked={requestReadReceipt}
+                onChange={(e) => setRequestReadReceipt(e.target.checked)}
+                className="rounded border-slate-600 bg-slate-950 text-blue-600"
+              />
+              <span>Уведомление о прочтении</span>
+            </label>
+            <span className="text-slate-500">Ctrl+Enter — отправить</span>
+          </div>
+
+          <div className="relative flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+            >
+              Отмена
+            </button>
+
+            <button
+              type="button"
+              disabled={isSending}
+              onClick={() => setShowSendLater((v) => !v)}
+              aria-expanded={showSendLater}
+              title="Отложенная отправка (Send Later)"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+            >
+              <Clock className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+              <span>Отложить</span>
+            </button>
+
+            {showSendLater && (
+              <div className="absolute right-0 bottom-full z-30 mb-2 w-64 space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs shadow-2xl">
+                <div className="font-semibold text-slate-200">
+                  Запланировать отправку
+                </div>
+                <div className="flex flex-col gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSendLater(false);
+                      void handleSubmit(
+                        undefined,
+                        Math.floor(Date.now() / 1000) + 3600,
+                      );
+                    }}
+                    className="rounded px-2 py-1 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    Через 1 час
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const tomorrow = new Date();
+                      tomorrow.setDate(tomorrow.getDate() + 1);
+                      tomorrow.setHours(9, 0, 0, 0);
+                      setShowSendLater(false);
+                      void handleSubmit(
+                        undefined,
+                        Math.floor(tomorrow.getTime() / 1000),
+                      );
+                    }}
+                    className="rounded px-2 py-1 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    Завтра в 09:00
+                  </button>
+                </div>
+                <div className="border-t border-slate-800 pt-2">
+                  <label
+                    htmlFor="send-later-dt"
+                    className="mb-1 block text-[11px] text-slate-400"
+                  >
+                    Своя дата и время:
+                  </label>
+                  <input
+                    id="send-later-dt"
+                    type="datetime-local"
+                    value={sendLaterInput}
+                    onChange={(e) => setSendLaterInput(e.target.value)}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const tsMs = Date.parse(sendLaterInput);
+                      if (Number.isNaN(tsMs) || tsMs <= Date.now()) {
+                        setError("Выберите будущее время для отложенной отправки.");
+                        return;
+                      }
+                      setShowSendLater(false);
+                      void handleSubmit(undefined, Math.floor(tsMs / 1000));
+                    }}
+                    className="mt-1.5 w-full rounded bg-blue-600 px-2.5 py-1 font-medium text-white hover:bg-blue-500"
+                  >
+                    Запланировать
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isSending || !editor}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-500 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isSending ? "Отправка..." : "Отправить"}</span>
+            </button>
+          </div>
+        </footer>
+      </form>
+    </main>
+  );
+}
+
+function ToolbarBtn({
+  label,
+  active,
+  onClick,
+  children,
+}: {
+  label: string;
+  active?: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      aria-pressed={active}
+      title={label}
+      className={`rounded p-1.5 transition focus-visible:outline-2 focus-visible:outline-blue-500 ${
+        active
+          ? "bg-blue-600/30 text-blue-300"
+          : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function RecipientAutocompleteInput({
+  id,
+  value,
+  placeholder,
+  suggestions,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  placeholder: string;
+  suggestions: ContactSuggestion[];
+  onChange: (value: string) => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const token = extractCurrentRecipientToken(value).toLowerCase();
+  const matches =
+    focused && token.length > 0
+      ? suggestions
+          .filter(
+            (s) =>
+              s.email.toLowerCase().includes(token) ||
+              s.display_name.toLowerCase().includes(token),
+          )
+          .slice(0, 7)
+      : [];
+
+  const applySuggestion = (s: ContactSuggestion) => {
+    const formatted = s.display_name
+      ? `${s.display_name} <${s.email}>`
+      : s.email;
+    onChange(replaceLastRecipientToken(value, formatted));
+    setActiveIdx(0);
+  };
+
+  return (
+    <div className="relative flex-1">
+      <input
+        id={id}
+        type="text"
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value);
+          setActiveIdx(0);
+        }}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setTimeout(() => setFocused(false), 150)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || matches.length === 0) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActiveIdx((i) => (i + 1) % matches.length);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActiveIdx((i) => (i - 1 + matches.length) % matches.length);
+          } else if (e.key === "Enter" || e.key === "Tab") {
+            e.preventDefault();
+            applySuggestion(matches[activeIdx] ?? matches[0]);
+          } else if (e.key === "Escape") {
+            setFocused(false);
+          }
+        }}
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        placeholder={placeholder}
+        className="w-full rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+      />
+      {matches.length > 0 && (
+        <ul
+          role="listbox"
+          className="absolute top-full right-0 left-0 z-30 mt-1 max-h-52 overflow-y-auto rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl"
+        >
+          {matches.map((s, idx) => (
+            <li key={s.email} role="option" aria-selected={idx === activeIdx}>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => setActiveIdx(idx)}
+                onClick={() => applySuggestion(s)}
+                className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs ${
+                  idx === activeIdx
+                    ? "bg-blue-600/25 text-slate-50"
+                    : "text-slate-200 hover:bg-slate-800"
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium">
+                    {s.display_name || s.email}
+                  </div>
+                  {s.display_name && (
+                    <div className="truncate text-[11px] text-slate-400">
+                      {s.email}
+                    </div>
+                  )}
+                </div>
+                <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                  {s.source === "address_book" ? "Контакт" : "История"}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

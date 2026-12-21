@@ -1,0 +1,1123 @@
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+
+import {
+  FALLBACK_PROVIDERS,
+  buildRedirectUriPreview,
+  extractEmailDomain,
+  formatOAuthResultSummary,
+  formatProviderSecuritySummary,
+  hasOAuthClientId,
+  isProviderOAuthReady,
+  shortProviderLabel,
+} from "../lib/providerHelpers";
+import { formatCommandError, isTauriRuntime, mailApi } from "../lib/tauriApi";
+import type {
+  Account,
+  AuthType,
+  CreateAccountRequest,
+  ImapSecurity,
+  OAuthLoginResult,
+  OAuthLoginStartResponse,
+  ProviderProfile,
+  SmtpSecurity,
+  UpdateAccountRequest,
+} from "../types/mail";
+
+interface AccountModalProps {
+  open: boolean;
+  editingAccount: Account | null;
+  isSubmitting: boolean;
+  onCreate: (req: CreateAccountRequest) => Promise<void>;
+  onUpdate: (req: UpdateAccountRequest) => Promise<void>;
+  onDelete: (accountId: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export function AccountModal({
+  open,
+  editingAccount,
+  isSubmitting,
+  onCreate,
+  onUpdate,
+  onDelete,
+  onClose,
+}: AccountModalProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const headingId = useId();
+
+  const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS);
+  const [detectedProvider, setDetectedProvider] = useState<ProviderProfile | null>(null);
+  const [hostsManuallyEdited, setHostsManuallyEdited] = useState(false);
+
+  const [email, setEmail] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [imapHost, setImapHost] = useState("");
+  const [imapPort, setImapPort] = useState("993");
+  const [imapSecurity, setImapSecurity] = useState<ImapSecurity | null>(null);
+  const [smtpHost, setSmtpHost] = useState("");
+  const [smtpPort, setSmtpPort] = useState("465");
+  const [smtpSecurity, setSmtpSecurity] = useState<SmtpSecurity | null>(null);
+  const [authType, setAuthType] = useState<AuthType>("password");
+  const [secret, setSecret] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
+  const [verifyConnection, setVerifyConnection] = useState(true);
+
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthRedirectPort, setOauthRedirectPort] = useState("");
+  const [oauthSession, setOauthSession] = useState<OAuthLoginStartResponse | null>(null);
+  const [oauthResult, setOauthResult] = useState<OAuthLoginResult | null>(null);
+  const [oauthPending, setOauthPending] = useState(false);
+
+  const [error, setError] = useState<string | null>(null);
+
+  const openInSystemBrowser = useCallback(async (url: string) => {
+    if (isTauriRuntime()) {
+      try {
+        await mailApi.openExternalUrl(url);
+        return;
+      } catch (err) {
+        setError(formatCommandError(err));
+        return;
+      }
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, []);
+
+  const syncOAuthFieldsFromProvider = useCallback((profile: ProviderProfile | null) => {
+    if (!profile?.oauth) return;
+    setOauthClientId(profile.oauth.client_id ?? "");
+    setOauthRedirectPort(
+      profile.oauth.redirect_port ? String(profile.oauth.redirect_port) : "",
+    );
+    setOauthClientSecret("");
+  }, []);
+
+  const applyProviderProfile = useCallback(
+    (profile: ProviderProfile, manual = false) => {
+      if (manual) {
+        setSecret("");
+        setOauthResult(null);
+        setAuthType("password");
+      }
+      setDetectedProvider(profile);
+      setImapHost(profile.imap_host);
+      setImapPort(String(profile.imap_port));
+      setImapSecurity(profile.imap_security);
+      setSmtpHost(profile.smtp_host);
+      setSmtpPort(String(profile.smtp_port));
+      setSmtpSecurity(profile.smtp_security);
+      setHostsManuallyEdited(manual);
+      syncOAuthFieldsFromProvider(profile);
+    },
+    [syncOAuthFieldsFromProvider],
+  );
+
+  // Cancel any in-flight local OAuth callback listener when closing or resetting.
+  const abortOAuthSession = useCallback(async (session: OAuthLoginStartResponse | null) => {
+    if (!session || !isTauriRuntime()) return;
+    try {
+      await mailApi.cancelOAuthLogin(session.session_id);
+    } catch {
+      // Ignore already-completed sessions.
+    }
+  }, []);
+
+  const reloadProviders = useCallback(async (): Promise<ProviderProfile[]> => {
+    if (!isTauriRuntime()) return providers;
+    try {
+      const list = await mailApi.listMailProviders();
+      if (list.length > 0) {
+        setProviders(list);
+        setDetectedProvider((prev) => {
+          if (!prev) return null;
+          const updated = list.find((p) => p.id === prev.id) ?? prev;
+          syncOAuthFieldsFromProvider(updated);
+          return updated;
+        });
+        return list;
+      }
+    } catch {
+      // Keep current list if backend is unavailable.
+    }
+    return providers;
+  }, [providers, syncOAuthFieldsFromProvider]);
+
+  // Load backend provider registry once on open.
+  useEffect(() => {
+    if (!open || !isTauriRuntime()) return;
+    let active = true;
+    mailApi
+      .listMailProviders()
+      .then((list) => {
+        if (active && list.length > 0) {
+          setProviders(list);
+        }
+      })
+      .catch(() => {
+        // Keep FALLBACK_PROVIDERS if unavailable.
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
+  // Synchronize native <dialog> showModal()/close() with `open`.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open) {
+      if (editingAccount) {
+        setEmail(editingAccount.email);
+        setDisplayName(editingAccount.display_name);
+        setImapHost(editingAccount.imap_host);
+        setImapPort(String(editingAccount.imap_port));
+        setImapSecurity(null);
+        setSmtpHost(editingAccount.smtp_host);
+        setSmtpPort(String(editingAccount.smtp_port));
+        setSmtpSecurity(null);
+        setAuthType(editingAccount.auth_type);
+        setSecret("");
+        setVerifyConnection(false);
+        setHostsManuallyEdited(true);
+      } else {
+        setEmail("");
+        setDisplayName("");
+        setImapHost("");
+        setImapPort("993");
+        setImapSecurity(null);
+        setSmtpHost("");
+        setSmtpPort("465");
+        setSmtpSecurity(null);
+        setAuthType("password");
+        setSecret("");
+        setVerifyConnection(true);
+        setHostsManuallyEdited(false);
+      }
+      setDetectedProvider(null);
+      setOauthClientId("");
+      setOauthClientSecret("");
+      setOauthRedirectPort("");
+      setOauthSession(null);
+      setOauthResult(null);
+      setOauthPending(false);
+      setShowSecret(false);
+      setError(null);
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [open, editingAccount]);
+
+  // Auto-detect mail provider from typed email domain.
+  useEffect(() => {
+    if (!open) return;
+    const domain = extractEmailDomain(email);
+    if (!domain) {
+      if (!editingAccount && !hostsManuallyEdited) {
+        setDetectedProvider(null);
+      }
+      return;
+    }
+
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      let profile: ProviderProfile | null = null;
+      if (isTauriRuntime()) {
+        try {
+          profile = await mailApi.detectMailProvider(email);
+        } catch {
+          profile = null;
+        }
+      }
+      if (!profile) {
+        profile =
+          providers.find((p) =>
+            domain.endsWith(".onmicrosoft.com")
+              ? p.id === "outlook"
+              : p.domains.includes(domain),
+          ) ?? null;
+      }
+
+      if (!active || (hostsManuallyEdited && !editingAccount)) return;
+      if (profile) {
+        const changedProvider = detectedProvider?.id !== profile.id;
+        setDetectedProvider(profile);
+        if (!editingAccount && !hostsManuallyEdited) {
+          applyProviderProfile(profile);
+        } else if (changedProvider) {
+          syncOAuthFieldsFromProvider(profile);
+        }
+      } else if (!editingAccount && detectedProvider) {
+        setDetectedProvider(null);
+        setImapHost("");
+        setSmtpHost("");
+        setImapSecurity(null);
+        setSmtpSecurity(null);
+        setAuthType("password");
+        setSecret("");
+      }
+    }, 180);
+
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [
+    open,
+    email,
+    editingAccount,
+    hostsManuallyEdited,
+    providers,
+    detectedProvider?.id,
+    applyProviderProfile,
+    syncOAuthFieldsFromProvider,
+  ]);
+
+  const handleClose = useCallback(() => {
+    if (oauthSession) {
+      void abortOAuthSession(oauthSession);
+      setOauthSession(null);
+      setOauthPending(false);
+    }
+    onClose();
+  }, [oauthSession, abortOAuthSession, onClose]);
+
+  const parseOptionalPort = (raw: string): number | null | "invalid" => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const num = Number.parseInt(trimmed, 10);
+    if (Number.isNaN(num) || num < 1 || num > 65535) return "invalid";
+    return num;
+  };
+
+  const handleSaveOAuthAppOnly = async () => {
+    if (!detectedProvider || detectedProvider.id === "custom") return;
+    setError(null);
+    const trimmedId = oauthClientId.trim();
+    if (!trimmedId) {
+      setError("Укажите OAuth2 Client ID для сохранения.");
+      return;
+    }
+    const parsedPort = parseOptionalPort(oauthRedirectPort);
+    if (parsedPort === "invalid") {
+      setError("Порт callback должен быть в диапазоне 1–65535.");
+      return;
+    }
+
+    try {
+      const updated = await mailApi.saveOAuthProviderApp({
+        provider_id: detectedProvider.id,
+        client_id: trimmedId,
+        client_secret: oauthClientSecret.trim() || null,
+        redirect_port: parsedPort,
+      });
+      setDetectedProvider(updated);
+      syncOAuthFieldsFromProvider(updated);
+      setProviders((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    } catch (err) {
+      setError(formatCommandError(err));
+    }
+  };
+
+  const handleClearOAuthApp = async () => {
+    if (!detectedProvider || detectedProvider.id === "custom") return;
+    setError(null);
+    try {
+      await mailApi.clearOAuthProviderApp(detectedProvider.id);
+      await reloadProviders();
+      setOauthClientId("");
+      setOauthClientSecret("");
+      setOauthRedirectPort("");
+    } catch (err) {
+      setError(formatCommandError(err));
+    }
+  };
+
+  const handleStartOAuth = async () => {
+    setError(null);
+    setOauthResult(null);
+
+    const providerForOAuth = detectedProvider;
+    if (!hasOAuthClientId(providerForOAuth, oauthClientId)) {
+      const envHint = providerForOAuth?.oauth?.client_id_env;
+      setError(
+        envHint
+          ? `Укажите OAuth2 Client ID (достаточно один раз — он сохранится локально, либо задайте ${envHint}).`
+          : "Укажите OAuth2 Client ID для запуска входа через браузер.",
+      );
+      return;
+    }
+
+    const parsedPort = parseOptionalPort(oauthRedirectPort);
+    if (parsedPort === "invalid") {
+      setError("Порт callback должен быть в диапазоне 1–65535.");
+      return;
+    }
+
+    setOauthPending(true);
+    try {
+      const started = await mailApi.startOAuthLogin({
+        email: email.trim() || null,
+        provider_id: providerForOAuth?.id ?? null,
+        client_id: oauthClientId.trim() || null,
+        client_secret: oauthClientSecret.trim() || null,
+        redirect_port: parsedPort,
+        open_browser: true,
+        timeout_secs: 180,
+        save_client_config: true,
+      });
+      setOauthSession(started);
+
+      const result = await mailApi.completeOAuthLogin(started.session_id, 190);
+      setOauthSession(null);
+      setOauthResult(result);
+      setSecret(result.token_json);
+      if (!email.trim() && result.email) {
+        setEmail(result.email);
+      }
+      await reloadProviders();
+    } catch (err) {
+      setOauthSession(null);
+      setError(formatCommandError(err));
+    } finally {
+      setOauthPending(false);
+    }
+  };
+
+  const handleCancelOAuth = async () => {
+    if (oauthSession) {
+      await abortOAuthSession(oauthSession);
+      setOauthSession(null);
+    }
+    setOauthPending(false);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (editingAccount && editingAccount.auth_type !== authType && !secret) {
+      setError("При смене способа входа нужно заново войти в ящик.");
+      return;
+    }
+    const parsedImapPort = Number(imapPort);
+    const parsedSmtpPort = Number(smtpPort);
+    if (
+      !Number.isInteger(parsedImapPort) ||
+      parsedImapPort < 1 ||
+      parsedImapPort > 65535 ||
+      !Number.isInteger(parsedSmtpPort) ||
+      parsedSmtpPort < 1 ||
+      parsedSmtpPort > 65535
+    ) {
+      setError("Порты IMAP и SMTP должны быть в диапазоне 1–65535.");
+      return;
+    }
+
+    try {
+      if (editingAccount) {
+        await onUpdate({
+          id: editingAccount.id,
+          email: email.trim(),
+          display_name: displayName.trim() || email.trim(),
+          imap_host: imapHost.trim(),
+          imap_port: parsedImapPort,
+          smtp_host: smtpHost.trim(),
+          smtp_port: parsedSmtpPort,
+          auth_type: authType,
+          secret: secret.length > 0 ? secret : null,
+          imap_security: imapSecurity,
+          smtp_security: smtpSecurity,
+          verify_connection: verifyConnection,
+        });
+      } else {
+        if (!secret) {
+          setError(
+            authType === "oauth2"
+              ? "Нажмите «Войти через браузер» для авторизации или вставьте Access Token."
+              : "Введите пароль или пароль приложения.",
+          );
+          return;
+        }
+        await onCreate({
+          email: email.trim(),
+          display_name: displayName.trim() || email.trim(),
+          imap_host: imapHost.trim(),
+          imap_port: parsedImapPort,
+          smtp_host: smtpHost.trim(),
+          smtp_port: parsedSmtpPort,
+          auth_type: authType,
+          secret,
+          imap_security: imapSecurity,
+          smtp_security: smtpSecurity,
+          verify_connection: verifyConnection,
+        });
+      }
+      handleClose();
+    } catch (err) {
+      setError(formatCommandError(err));
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!editingAccount) return;
+    setError(null);
+    try {
+      await onDelete(editingAccount.id);
+      handleClose();
+    } catch (err) {
+      setError(formatCommandError(err));
+    }
+  };
+
+  const providerOAuthReady = isProviderOAuthReady(detectedProvider);
+  const providerBadge = detectedProvider ? shortProviderLabel(detectedProvider.id) : null;
+  const redirectUriPreview = buildRedirectUriPreview(detectedProvider, oauthRedirectPort);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      onCancel={(e) => {
+        e.preventDefault();
+        handleClose();
+      }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) {
+          handleClose();
+        }
+      }}
+      aria-labelledby={headingId}
+      className="m-auto w-full max-w-xl rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl"
+    >
+      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+        <h2 id={headingId} className="text-sm font-semibold text-slate-50">
+          {editingAccount ? "Настройки ящика" : "Подключить почтовый ящик"}
+        </h2>
+        <button
+          type="button"
+          onClick={handleClose}
+          aria-label="Закрыть окно"
+          className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-3.5 px-5 py-4 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button type="button" className={`rounded-md border px-2.5 py-1 ${!detectedProvider ? "border-blue-500 bg-blue-500/15 text-blue-200" : "border-slate-700 text-slate-300"}`}
+            onClick={() => {
+              setHostsManuallyEdited(true);
+              setDetectedProvider(null);
+              setAuthType("password");
+              setSecret("");
+              setImapSecurity(null);
+              setSmtpSecurity(null);
+              setImapHost(""); setSmtpHost("");
+              setImapPort("993"); setSmtpPort("465");
+            }}>Свой сервер</button>
+          {providers.map((provider) => {
+            const selected = detectedProvider?.id === provider.id;
+            return (
+              <button
+                key={provider.id}
+                type="button"
+                onClick={() => applyProviderProfile(provider, true)}
+                className={`rounded-md border px-2.5 py-1 text-[11px] transition ${
+                  selected
+                    ? "border-blue-500 bg-blue-500/15 font-medium text-blue-200"
+                    : "border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500 hover:text-blue-300"
+                }`}
+              >
+                {shortProviderLabel(provider.id)}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-email" className="text-slate-300">
+              Адрес почты <span aria-hidden="true">*</span>
+            </label>
+            <input
+              id="acc-email"
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+              value={email}
+              onChange={(e) => {
+                if (!editingAccount && !hostsManuallyEdited && extractEmailDomain(e.target.value) !== extractEmailDomain(email)) {
+                  setDetectedProvider(null);
+                  setImapHost(""); setSmtpHost("");
+                  setImapSecurity(null); setSmtpSecurity(null);
+                  setAuthType("password"); setSecret("");
+                  setOauthResult(null);
+                }
+                setEmail(e.target.value);
+              }}
+              placeholder="name@company.ru"
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-name" className="text-slate-300">
+              Отображаемое имя
+            </label>
+            <input
+              id="acc-name"
+              type="text"
+              autoComplete="name"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="Иван Петров"
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {detectedProvider && (
+          <div className="flex items-start justify-between gap-2 rounded-lg border border-blue-500/30 bg-blue-950/30 px-3 py-2 text-[11px] text-blue-100">
+            <div className="flex items-start gap-2">
+              <Sparkles
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400"
+                aria-hidden="true"
+              />
+              <div>
+                <div className="font-medium text-blue-200">
+                  Автонастройка: {detectedProvider.display_name}
+                </div>
+                <div className="text-slate-300">
+                  {formatProviderSecuritySummary(detectedProvider)}
+                </div>
+              </div>
+            </div>
+            {(imapHost !== detectedProvider.imap_host ||
+              smtpHost !== detectedProvider.smtp_host) && (
+              <button
+                type="button"
+                onClick={() => applyProviderProfile(detectedProvider, true)}
+                className="shrink-0 rounded border border-blue-400/50 bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-200 hover:bg-blue-500/30"
+              >
+                Применить
+              </button>
+            )}
+          </div>
+        )}
+
+        {!detectedProvider && (
+          <p className="text-slate-400">Для рабочей почты укажите серверы вашей организации. Обычно для входа нужен адрес почты и обычный пароль от ящика.</p>
+        )}
+        <div className="grid grid-cols-[1fr_96px] gap-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-imap-host" className="text-slate-300">
+              Входящая почта (IMAP) <span aria-hidden="true">*</span>
+            </label>
+            <input
+              id="acc-imap-host"
+              type="text"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+              value={imapHost}
+              onChange={(e) => {
+                setHostsManuallyEdited(true);
+                setImapHost(e.target.value);
+              }}
+              placeholder="imap.example.com"
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-imap-port" className="text-slate-300">
+              Порт
+            </label>
+            <input
+              id="acc-imap-port"
+              type="text"
+              inputMode="numeric"
+              required
+              value={imapPort}
+              onChange={(e) => {
+                setHostsManuallyEdited(true);
+                setImapPort(e.target.value);
+                setImapSecurity(null);
+              }}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-[1fr_96px] gap-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-smtp-host" className="text-slate-300">
+              Исходящая почта (SMTP) <span aria-hidden="true">*</span>
+            </label>
+            <input
+              id="acc-smtp-host"
+              type="text"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+              value={smtpHost}
+              onChange={(e) => {
+                setHostsManuallyEdited(true);
+                setSmtpHost(e.target.value);
+              }}
+              placeholder="smtp.example.com"
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="acc-smtp-port" className="text-slate-300">
+              Порт
+            </label>
+            <input
+              id="acc-smtp-port"
+              type="text"
+              inputMode="numeric"
+              required
+              value={smtpPort}
+              onChange={(e) => {
+                setHostsManuallyEdited(true);
+                setSmtpPort(e.target.value);
+                setSmtpSecurity(null);
+              }}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {(detectedProvider?.supports_oauth2 || editingAccount?.auth_type === "oauth2") && (
+          <div className="flex items-center gap-2">
+            {(["password", "oauth2"] as const).map((method) => (
+              <button key={method} type="button" disabled={oauthPending}
+                aria-pressed={authType === method}
+                onClick={() => {
+                  if (authType === method) return;
+                  setAuthType(method);
+                  setSecret("");
+                  setOauthResult(null);
+                  setShowSecret(false);
+                  setError(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 px-3 py-2 text-slate-300 aria-pressed:border-blue-500 aria-pressed:bg-blue-600/20 aria-pressed:text-blue-100">
+                {method === "password" ? <KeyRound className="h-3.5 w-3.5" /> : <Globe className="h-3.5 w-3.5" />}
+                {method === "password" ? "Пароль от почты" : "Войти через браузер"}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {authType === "oauth2" ? (
+          <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+            {providerOAuthReady ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={oauthPending || isSubmitting}
+                    onClick={() => void handleStartOAuth()}
+                    className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-3.5 py-2 font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {oauthPending ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Globe className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>
+                      {oauthPending
+                        ? "Ожидание входа в браузере..."
+                        : providerBadge
+                          ? `Войти через браузер (${providerBadge})`
+                          : "Войти через браузер"}
+                    </span>
+                  </button>
+
+                  {oauthPending && oauthSession && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelOAuth()}
+                      className="rounded-md border border-slate-600 px-2.5 py-1.5 text-slate-300 hover:bg-slate-800"
+                    >
+                      Отменить вход
+                    </button>
+                  )}
+                </div>
+
+                <details className="text-[11px] text-slate-400">
+                  <summary className="cursor-pointer select-none hover:text-slate-200">
+                    Настройки OAuth-приложения — сохранены ({detectedProvider?.oauth?.client_id?.slice(0, 18)}…)
+                  </summary>
+                  <div className="mt-2 space-y-2 rounded border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="grid grid-cols-[1fr_1fr_92px] gap-2">
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="acc-oauth-client-id" className="text-slate-300">
+                          OAuth2 Client ID
+                        </label>
+                        <input
+                          id="acc-oauth-client-id"
+                          type="text"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={oauthClientId}
+                          onChange={(e) => setOauthClientId(e.target.value)}
+                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-blue-500 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="acc-oauth-client-secret" className="text-slate-300">
+                          {detectedProvider?.oauth?.has_client_secret
+                            ? "Client Secret (сохранён)"
+                            : "Client Secret (опц.)"}
+                        </label>
+                        <input
+                          id="acc-oauth-client-secret"
+                          type="password"
+                          value={oauthClientSecret}
+                          onChange={(e) => setOauthClientSecret(e.target.value)}
+                          placeholder={
+                            detectedProvider?.oauth?.has_client_secret ? "••••••" : "Необязательно"
+                          }
+                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-blue-500 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="acc-oauth-port" className="text-slate-300">
+                          Порт (опц.)
+                        </label>
+                        <input
+                          id="acc-oauth-port"
+                          type="text"
+                          inputMode="numeric"
+                          value={oauthRedirectPort}
+                          onChange={(e) => setOauthRedirectPort(e.target.value)}
+                          placeholder="auto"
+                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-blue-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-slate-400">
+                        Redirect URI: <code>{redirectUriPreview}</code>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveOAuthAppOnly()}
+                          className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                        >
+                          Обновить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleClearOAuthApp()}
+                          className="rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-950/60"
+                        >
+                          Сбросить
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <>
+                <div className="space-y-1 text-[11px] text-slate-300">
+                  <div className="font-medium text-slate-100">
+                    Однократная настройка OAuth2 для браузерного входа
+                  </div>
+                  <p className="text-slate-400">
+                    Провайдер требует зарегистрированный <code className="text-slate-300">Client ID</code> (вводится один раз и сохраняется в приложении).{" "}
+                    {detectedProvider?.oauth?.console_hint ??
+                      "Укажите Client ID и при необходимости фиксированный порт callback."}
+                  </p>
+                  {detectedProvider?.oauth?.console_url && (
+                    <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openInSystemBrowser(detectedProvider.oauth!.console_url)
+                        }
+                        className="inline-flex items-center gap-1 font-medium text-blue-400 underline hover:text-blue-300"
+                      >
+                        <span>Открыть консоль разработчика ({providerBadge})</span>
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                      <span className="text-[10px] text-slate-400">
+                        Redirect URI: <code className="text-slate-300">{redirectUriPreview}</code>
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-[1fr_1fr_92px] gap-2">
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="acc-oauth-client-id" className="text-slate-300">
+                      OAuth2 Client ID *
+                    </label>
+                    <input
+                      id="acc-oauth-client-id"
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={oauthClientId}
+                      onChange={(e) => setOauthClientId(e.target.value)}
+                      placeholder={
+                        detectedProvider?.oauth?.client_id_env ?? "Client ID приложения"
+                      }
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="acc-oauth-client-secret" className="text-slate-300">
+                      Client Secret (опц.)
+                    </label>
+                    <input
+                      id="acc-oauth-client-secret"
+                      type="password"
+                      value={oauthClientSecret}
+                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                      placeholder="Если требуется"
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="acc-oauth-port" className="text-slate-300">
+                      Порт (опц.)
+                    </label>
+                    <input
+                      id="acc-oauth-port"
+                      type="text"
+                      inputMode="numeric"
+                      value={oauthRedirectPort}
+                      onChange={(e) => setOauthRedirectPort(e.target.value)}
+                      placeholder="auto"
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={oauthPending || isSubmitting}
+                    onClick={() => void handleStartOAuth()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {oauthPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {oauthPending
+                        ? "Ожидание браузера..."
+                        : "Сохранить и войти через браузер"}
+                    </span>
+                  </button>
+
+                  {oauthPending && oauthSession && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelOAuth()}
+                      className="rounded-md border border-slate-600 px-2.5 py-1.5 text-slate-300 hover:bg-slate-800"
+                    >
+                      Отменить вход
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {oauthPending && oauthSession && (
+              <div className="space-y-1 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-100">
+                <div>
+                  Завершите вход в открывшемся окне браузера (callback{" "}
+                  <code className="text-amber-200">{oauthSession.redirect_uri}</code>).
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void openInSystemBrowser(oauthSession.auth_url)}
+                  className="inline-flex items-center gap-1 text-blue-300 underline hover:text-blue-200"
+                >
+                  <span>Открыть ссылку авторизации повторно в браузере</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            {oauthResult && (
+              <div className="flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                <span>{formatOAuthResultSummary(oauthResult)}</span>
+              </div>
+            )}
+
+            <details className="text-[11px] text-slate-400">
+              <summary className="cursor-pointer select-none hover:text-slate-200">
+                Или вставить Access Token / JSON-токен вручную
+              </summary>
+              <div className="relative mt-2">
+                <input
+                  id="acc-secret"
+                  type={showSecret ? "text" : "password"}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder="Access Token или OAuthTokenSet JSON (сохраняется в Keyring ОС)"
+                  className="w-full rounded-md border border-slate-700 bg-slate-900 py-1.5 pr-9 pl-2.5 text-slate-100 focus:border-blue-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((v) => !v)}
+                  aria-pressed={showSecret}
+                  aria-label={showSecret ? "Скрыть токен" : "Показать токен"}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-100"
+                >
+                  {showSecret ? (
+                    <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </details>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex flex-col gap-1">
+              <label htmlFor="acc-secret" className="text-slate-300">
+                {editingAccount
+                  ? "Новый пароль (оставьте поле пустым, чтобы сохранить текущий)"
+                  : "Пароль от почты *"}
+              </label>
+              <div className="relative">
+                <input
+                  id="acc-secret"
+                  type={showSecret ? "text" : "password"}
+                  autoComplete="current-password"
+                  required={!editingAccount}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder="Введите пароль от ящика"
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 py-2 pr-9 pl-2.5 text-slate-100 focus:border-blue-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((v) => !v)}
+                  aria-pressed={showSecret}
+                  aria-label={showSecret ? "Скрыть пароль" : "Показать пароль"}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-100"
+                >
+                  {showSecret ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {detectedProvider?.app_password_url && (
+              <details className="rounded-md border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-300">
+                <summary className="cursor-pointer">Если сервис требует отдельный пароль приложения</summary>
+                {detectedProvider.app_password_hint && (
+                  <p className="mb-1">{detectedProvider.app_password_hint}</p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void openInSystemBrowser(detectedProvider.app_password_url!)}
+                  className="inline-flex items-center gap-1 font-medium text-blue-400 underline hover:text-blue-300"
+                >
+                  <span>Создать пароль приложения ({providerBadge})</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </details>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center gap-2 pt-1">
+          <input
+            id="acc-verify"
+            type="checkbox"
+            checked={verifyConnection}
+            onChange={(e) => setVerifyConnection(e.target.checked)}
+            className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
+          />
+          <label htmlFor="acc-verify" className="text-slate-300">
+            Проверить IMAP и SMTP подключение перед сохранением
+          </label>
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-md border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-rose-200"
+          >
+            {error}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between border-t border-slate-800 pt-3">
+          {editingAccount ? (
+            <button
+              type="button"
+              onClick={() => void handleDelete()}
+              disabled={isSubmitting || oauthPending}
+              className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 px-3 py-1.5 font-medium text-rose-300 transition hover:bg-rose-950/60 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Удалить аккаунт</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleClose}
+              className="rounded-md border border-slate-700 px-3 py-1.5 font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Отмена
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || oauthPending}
+              className="rounded-md bg-blue-600 px-4 py-1.5 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+            >
+              {isSubmitting
+                ? "Проверка..."
+                : editingAccount
+                  ? "Сохранить"
+                  : "Подключить"}
+            </button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+  );
+}

@@ -1,0 +1,191 @@
+use tauri::State;
+use tracing::warn;
+
+use crate::commands::AppState;
+use crate::commands::dto::CommandError;
+use crate::core::db::models::Account;
+use crate::core::providers::{ProviderId, ProviderProfile};
+use crate::core::service::{
+    CreateAccountRequest, OAuthLoginResult, OAuthLoginStartResponse, SaveOAuthProviderAppRequest,
+    StartOAuthLoginRequest, UpdateAccountRequest,
+};
+
+#[tauri::command]
+pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, CommandError> {
+    state.service.list_accounts().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn create_account(
+    state: State<'_, AppState>,
+    request: CreateAccountRequest,
+) -> Result<Account, CommandError> {
+    state
+        .service
+        .create_account(request)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn update_account(
+    state: State<'_, AppState>,
+    request: UpdateAccountRequest,
+) -> Result<Account, CommandError> {
+    state
+        .service
+        .update_account(request)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), CommandError> {
+    state
+        .service
+        .delete_account(&account_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_mail_providers(
+    state: State<'_, AppState>,
+) -> Result<Vec<ProviderProfile>, CommandError> {
+    state
+        .service
+        .list_mail_providers()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn detect_mail_provider(
+    state: State<'_, AppState>,
+    email: String,
+) -> Result<Option<ProviderProfile>, CommandError> {
+    state
+        .service
+        .detect_mail_provider(&email)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_oauth_provider_app(
+    state: State<'_, AppState>,
+    request: SaveOAuthProviderAppRequest,
+) -> Result<ProviderProfile, CommandError> {
+    state
+        .service
+        .save_oauth_provider_app(request)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn clear_oauth_provider_app(
+    state: State<'_, AppState>,
+    provider_id: ProviderId,
+) -> Result<(), CommandError> {
+    state
+        .service
+        .clear_oauth_provider_app(provider_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn start_oauth_login(
+    state: State<'_, AppState>,
+    request: StartOAuthLoginRequest,
+) -> Result<OAuthLoginStartResponse, CommandError> {
+    let should_open_browser = request.open_browser.unwrap_or(true);
+    let response = state.service.start_oauth_login(request).await?;
+    if should_open_browser {
+        if let Err(err) = launch_system_browser(&response.auth_url) {
+            warn!(error = %err, "failed to open system browser for OAuth2 URL");
+        }
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn complete_oauth_login(
+    state: State<'_, AppState>,
+    session_id: String,
+    timeout_secs: Option<u64>,
+) -> Result<OAuthLoginResult, CommandError> {
+    state
+        .service
+        .complete_oauth_login(&session_id, timeout_secs)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cancel_oauth_login(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), CommandError> {
+    state
+        .service
+        .cancel_oauth_login(&session_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), CommandError> {
+    launch_system_browser(&url).map_err(|err| CommandError {
+        code: "invalid_input".to_owned(),
+        message: err,
+    })
+}
+
+fn launch_system_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://127.0.0.1:")) {
+        return Err("unsupported browser URL scheme".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("browser URL contains invalid whitespace or control characters".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -FilePath $env:AM_OPEN_URL",
+            ])
+            .env("AM_OPEN_URL", trimmed)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("failed to launch system browser: {err}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("failed to launch browser via open: {err}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("failed to launch browser via xdg-open: {err}"))?;
+    }
+    Ok(())
+}

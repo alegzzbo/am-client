@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="20" y1="2" x2="95" y2="124" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2696ff"/>
+      <stop offset=".55" stop-color="#2559ec"/>
+      <stop offset="1" stop-color="#112c9b"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".45" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#c1eaff"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2=".6">
+      <stop stop-color="#a1faff"/>
+      <stop offset="1" stop-color="#31ccfa"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="31" fill="url(#tile)"/>
+  <path d="M21 45v42q0 12 12 12h62q12 0 12-12V45L64 78Z" fill="#122d9b" opacity=".55"/>
+  <path d="M20 43v40q0 12 12 12h64q12 0 12-12V43L64 76Z" fill="url(#paper)"/>
+  <path d="M21 88 55 61l9 15 11-13 30 28q-3 4-10 4H32q-8 0-11-7Z" fill="url(#fold)"/>
+  <path d="M20 43 58 74q6 5 12 0l38-31v-4l-44 25-44-25Z" fill="#2056da"/>
+  <path d="M22 37q3-5 11-5h62q8 0 11 5L68 66q-4 3-8 0Z" fill="#fff"/>
+</svg>

@@ -1,0 +1,46 @@
+[package]
+name = "am-client"
+version = "0.1.6"
+description = "Desktop email client powered by Tauri v2, React, TypeScript, and SQLite FTS5"
+authors = ["AM Client Contributors"]
+edition = "2021"
+
+[lib]
+name = "am_client_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+async-trait = "0.1"
+base64 = "0.23"
+futures-util = "0.3"
+regex = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+webpki-roots = "1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls-tls"] }
+mail-parser = "1"
+keyring = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "2"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com"] }
+tempfile = "3"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"

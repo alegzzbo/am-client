@@ -1,0 +1,49 @@
+# JavaScript / Vite
+node_modules/
+dist/
+dist-ssr/
+.vite/
+coverage/
+*.tsbuildinfo
+*.log
+
+# Rust / Tauri (keep Cargo.lock, package-lock.json and application icons)
+target/
+/src-tauri/gen/
+*.pdb
+*.exe
+*.msi
+*.dll
+
+# Local mail, attachments and backups
+*.db
+*.db-*
+*.sqlite*
+*.eml
+*.mbox
+*.pst
+*.ost
+attachments/
+backups/
+
+# Signing material and per-machine configuration
+.env
+.env.*
+!.env.example
+*.local
+*.key
+*.key.pub
+*.pem
+*.p12
+*.pfx
+*.sig
+.tauri/
+/secrets/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
