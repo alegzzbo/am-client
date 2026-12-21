@@ -574,6 +574,16 @@ fn parse_token_response(
     })?;
 
     if let Some(err_code) = parsed.error {
+        if ctx.fallback_refresh_token.is_some()
+            && matches!(
+                err_code.as_str(),
+                "invalid_grant" | "invalid_client" | "interaction_required" | "login_required"
+            )
+        {
+            return Err(CoreError::SignInRequired(
+                ctx.fallback_email.unwrap_or_default().to_owned(),
+            ));
+        }
         let desc = parsed.error_description.unwrap_or_default();
         let detail = if desc.is_empty() {
             err_code
@@ -761,9 +771,7 @@ pub async fn resolve_valid_access_token(
 ) -> CoreResult<String> {
     let raw = get_secret_async(Arc::clone(&secrets), cred_ref.to_owned())
         .await?
-        .ok_or_else(|| {
-            CoreError::Credentials(format!("no stored credentials found for account {email}"))
-        })?;
+        .ok_or_else(|| CoreError::SignInRequired(email.to_owned()))?;
 
     let Some(tokens) = OAuthTokenSet::from_secret_str(&raw) else {
         // Plain manually-pasted access token string (no refresh metadata available).
@@ -774,11 +782,10 @@ pub async fn resolve_valid_access_token(
         return Ok(tokens.access_token);
     }
 
-    let refresh_token = tokens.refresh_token.as_deref().ok_or_else(|| {
-        CoreError::OAuth(format!(
-            "OAuth2 access token for {email} expired and no refresh_token is stored; please sign in again"
-        ))
-    })?;
+    let refresh_token = tokens
+        .refresh_token
+        .as_deref()
+        .ok_or_else(|| CoreError::SignInRequired(email.to_owned()))?;
 
     let provider_oauth = tokens
         .provider_id
@@ -831,7 +838,11 @@ pub async fn resolve_valid_access_token(
         &tokens,
         now_ts,
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        CoreError::SignInRequired(_) => CoreError::SignInRequired(email.to_owned()),
+        other => other,
+    })?;
 
     store_oauth_tokens(secrets, cred_ref, &refreshed).await?;
     Ok(refreshed.access_token)
@@ -856,6 +867,23 @@ mod tests {
     use crate::core::error::CoreError;
     use crate::core::providers::ProviderId;
     use crate::core::secrets::InMemorySecretStore;
+
+    #[test]
+    fn rejected_refresh_requests_sign_in_without_echoing_provider_details() {
+        let result = super::parse_token_response(
+            400,
+            r#"{"error":"invalid_grant","error_description":"private details"}"#,
+            100,
+            super::TokenResponseContext {
+                provider_id: Some(ProviderId::Outlook),
+                client_id: Some("example"),
+                token_url: None,
+                fallback_refresh_token: Some("expired"),
+                fallback_email: Some("user@example.org"),
+            },
+        );
+        assert!(matches!(result, Err(CoreError::SignInRequired(email)) if email == "user@example.org"));
+    }
 
     #[test]
     fn pkce_rfc7636_appendix_b_vector_and_randomness() {

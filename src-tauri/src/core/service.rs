@@ -1,3 +1,5 @@
+pub(crate) mod transfer;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -933,9 +935,11 @@ impl MailService {
             created_at: existing.created_at,
         };
 
-        self.db
+        let account = self.db
             .with_tx_async(move |tx| db_update_account(tx, &updated))
-            .await
+            .await?;
+        self.schedule_changed.send_replace(());
+        Ok(account)
     }
 
     pub async fn delete_account(&self, account_id: &str) -> CoreResult<()> {
@@ -2163,12 +2167,7 @@ impl MailService {
                 account.credential_ref.clone(),
             )
             .await?
-            .ok_or_else(|| {
-                CoreError::Credentials(format!(
-                    "no stored credentials found for account {}",
-                    account.email
-                ))
-            })?,
+            .ok_or_else(|| CoreError::SignInRequired(account.email.clone()))?,
         };
         Ok((account, secret))
     }

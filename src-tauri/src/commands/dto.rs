@@ -28,6 +28,7 @@ impl From<CoreError> for CommandError {
             CoreError::Tls(_) => "tls",
             CoreError::Sync(_) => "sync",
             CoreError::Credentials(_) => "credentials",
+            CoreError::SignInRequired(_) => "sign_in_required",
             CoreError::OAuth(_) => "oauth",
             CoreError::Io(_) => "io",
         };

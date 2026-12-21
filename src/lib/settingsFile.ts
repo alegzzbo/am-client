@@ -34,9 +34,23 @@ export async function readSettings(file: File) {
 export function saveSettings(file: SettingsFile) {
   const blob = new Blob([JSON.stringify(file, null, 2)], { type: "application/json" });
   if (blob.size > 64 * 1024 * 1024) throw new Error("Файл настроек больше 64 МБ. Уменьшите число звуков.");
+  download(blob, "AM-Client-settings.json");
+}
+
+export async function readBackup(file: File) {
+  if (file.size > 96 * 1024 * 1024) throw new Error("Архив больше 96 МБ.");
+  if (!file.size) throw new Error("Архив пуст.");
+  return file.text();
+}
+
+export function saveBackup(archive: string) {
+  download(new Blob([archive], { type: "application/octet-stream" }), "AM-Client.ambackup");
+}
+
+function download(blob: Blob, name: string) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = "AM-Client-settings.json";
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 5000);
 }

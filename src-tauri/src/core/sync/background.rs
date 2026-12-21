@@ -10,8 +10,8 @@ use crate::core::db::folders::total_unread_count;
 use crate::core::db::messages::unsnooze_due_messages;
 use crate::core::db::now_unix_secs;
 use crate::core::db::sync_queue::fetch_ready_sync_items;
-use crate::core::error::CoreResult;
-use crate::core::events::{NewMessagesEvent, SyncEventSink};
+use crate::core::error::{CoreError, CoreResult};
+use crate::core::events::{NewMessagesEvent, SyncErrorEvent, SyncEventSink};
 use crate::core::export::{BackupReport, prune_old_backups};
 use crate::core::imap::{AsyncImapClient, IdleOutcome, ImapClient};
 use crate::core::service::MailService;
@@ -334,6 +334,19 @@ pub async fn run_account_idle_loop(
         let result = service.sync_account_now(
             &account_id, None, None, None, sink.as_ref(),
         ).await;
+        // A missing login or rejected refresh token needs user action. Do not
+        // replay a rejected token on every reconnect while other mailboxes sync.
+        if let Err(err @ CoreError::SignInRequired(_)) = &result {
+            idle = None;
+            sink.emit_sync_error(SyncErrorEvent {
+                account_id: account_id.clone(),
+                message: err.to_string(),
+            });
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = changed.changed() => continue,
+            }
+        }
         let interval = Duration::from_secs(u64::from(prefs.sync_interval_minutes) * 60);
         let delay = if let Err(err) = result {
             idle = None;

@@ -145,6 +145,8 @@ pub fn run() {
             commands::rules::get_notification_settings,
             commands::settings::export_settings,
             commands::settings::import_settings,
+            commands::settings::export_backup,
+            commands::settings::import_backup,
             commands::settings::windows_startup,
             commands::sounds::import_sound,
             commands::sounds::test_notification,

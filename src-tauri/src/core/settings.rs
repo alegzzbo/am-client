@@ -1,26 +1,36 @@
-//! Portable preferences. Secrets, keyring references and message data stay on this PC.
+//! Portable JSON preferences. Never include secrets, keyring references or message data.
 use std::collections::HashMap;
 
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::db::models::{AuthType, FolderType};
 use super::db::{accounts, folders, quick_actions, tags, templates};
 use super::error::{CoreError, CoreResult};
 use super::notifications::{self, NotificationSettings};
 use super::rules::{self, RuleAction, RuleCondition};
 
 #[derive(Deserialize)]
-struct Profile {
-    id: String,
-    email: String,
+pub(super) struct Profile {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub auth_type: AuthType,
 }
 
 #[derive(Deserialize)]
-struct Folder {
+pub(super) struct Folder {
     id: String,
-    account_id: String,
-    remote_name: String,
+    pub account_id: String,
+    pub remote_name: String,
+    // Absent in settings JSON exported by 0.1.10.
+    pub name: Option<String>,
+    pub folder_type: Option<FolderType>,
     is_favorite: bool,
     sort_order: i64,
 }
@@ -30,8 +40,8 @@ pub struct Settings {
     format: String,
     #[serde(default)]
     pub sounds: HashMap<String, String>,
-    accounts: Vec<Profile>,
-    folders: Vec<Folder>,
+    pub(super) accounts: Vec<Profile>,
+    pub(super) folders: Vec<Folder>,
     preferences: NotificationSettings,
     rules: Vec<rules::UpsertMailRuleRequest>,
     templates: Vec<templates::SaveReplyTemplate>,
@@ -52,6 +62,7 @@ pub fn export(conn: &Connection) -> CoreResult<Value> {
         for f in folders::list_folders(conn, &a.id)? {
             mailboxes.push(json!({
                 "id": f.id, "account_id": f.account_id, "remote_name": f.remote_name,
+                "name": f.name, "folder_type": f.folder_type,
                 "is_favorite": f.is_favorite, "sort_order": f.sort_order
             }));
         }

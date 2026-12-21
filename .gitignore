@@ -23,6 +23,8 @@ target/
 *.mbox
 *.pst
 *.ost
+*.ambackup
+AM-Client-settings*.json
 attachments/
 backups/
 

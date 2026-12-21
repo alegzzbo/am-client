@@ -44,6 +44,7 @@ interface AccountModalProps {
   onCreate: (req: CreateAccountRequest) => Promise<void>;
   onUpdate: (req: UpdateAccountRequest) => Promise<void>;
   onDelete: (accountId: string) => Promise<void>;
+  onRestore: (file: File) => void;
   onClose: () => void;
 }
 
@@ -54,6 +55,7 @@ export function AccountModal({
   onCreate,
   onUpdate,
   onDelete,
+  onRestore,
   onClose,
 }: AccountModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -520,7 +522,16 @@ export function AccountModal({
 
       <form onSubmit={handleSubmit} className="space-y-3.5 px-5 py-4 text-xs">
         {!editingAccount && <div className="space-y-2">
-          <label className="cursor-pointer text-blue-300 hover:underline">Заполнить из файла настроек…
+          <label className="block cursor-pointer text-blue-300 hover:underline">
+            Восстановить ящики и пароли из архива…
+            <input hidden disabled={oauthPending || isSubmitting} type="file" accept=".ambackup" onChange={event => {
+              const file = event.target.files?.[0];
+              if (!file) return;
+              handleClose();
+              onRestore(file);
+            }}/>
+          </label>
+          <label className="cursor-pointer text-blue-300 hover:underline">Заполнить из JSON без паролей…
             <input hidden type="file" accept=".json,application/json" onChange={async event => {
               const file = event.target.files?.[0];
               event.target.value = "";

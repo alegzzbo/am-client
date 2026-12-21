@@ -224,6 +224,10 @@ export const mailApi = {
   // Notifications & Window Focus
   windowsStartup: (enabled?: boolean) => invoke<boolean>("windows_startup", { enabled }),
   exportSettings: () => invoke<import("./settingsFile").SettingsFile>("export_settings"),
+  exportBackup: (password: string, includeOauth: boolean) =>
+    invoke<{ archive: string; requires_login: string[] }>("export_backup", { password, includeOauth }),
+  importBackup: (password: string, archive: string) =>
+    invoke<{ added: number; existing: number; requires_login: string[] }>("import_backup", { password, archive }),
   importSettings: (file: import("./settingsFile").SettingsFile) => invoke<void>("import_settings", { file }),
   getNotificationSettings: (scopeId?: string | null) =>
     invoke<NotificationSettings>("get_notification_settings", {

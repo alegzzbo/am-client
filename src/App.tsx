@@ -110,6 +110,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
   const [showSenderHistory, setShowSenderHistory] = useState(false);
   const [ruleSeed, setRuleSeed] = useState<{ sender: string; subject: string; spam: boolean } | null>(null);
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [previewFile, setPreviewFile] = useState<Attachment | AllAttachmentItem | null>(null);
   const [previewError, setPreviewError] = useState("");
   const openingFiles = useRef(new Set<string>());
@@ -2167,6 +2168,10 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               await deleteAccountMut.mutateAsync(id);
             }}
             onClose={closeAccountModal}
+            onRestore={file => {
+              setRestoreFile(file);
+              openNotificationsModal();
+            }}
           />
         )}
 
@@ -2204,12 +2209,16 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         {notificationsModalOpen && (
           <NotificationSettingsModal
             open={notificationsModalOpen}
+            initialArchive={restoreFile}
             settings={notificationSettingsQuery.data ?? null}
             isSaving={saveNotifMut.isPending}
             onSave={async (settings) => {
               await saveNotifMut.mutateAsync(settings);
             }}
-            onClose={closeNotificationsModal}
+            onClose={() => {
+              setRestoreFile(null);
+              closeNotificationsModal();
+            }}
           />
         )}
 

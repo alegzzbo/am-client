@@ -45,6 +45,9 @@ pub enum CoreError {
     #[error("credentials store error: {0}")]
     Credentials(String),
 
+    #[error("Откройте настройки ящика {0} и войдите заново.")]
+    SignInRequired(String),
+
     #[error("oauth error: {0}")]
     OAuth(String),
 

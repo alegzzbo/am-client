@@ -1,6 +1,16 @@
 import test from "node:test";
 import { Virtualizer } from "@tanstack/react-virtual";
-import { parseSettings } from "../settingsFile.ts";
+import { parseSettings, readBackup } from "../settingsFile.ts";
+
+test("backup import rejects empty and oversized files before reading them", async () => {
+  for (const size of [0, 96 * 1024 * 1024 + 1]) {
+    const file = { size, text: () => assert.fail("should not read file") } as unknown as File;
+    await assert.rejects(readBackup(file), /пуст|96 МБ/);
+  }
+  const file = new File(["encrypted-payload"], "test.ambackup");
+  assert.equal(await readBackup(file), "encrypted-payload");
+  assert.throws(() => parseSettings("encrypted-payload"));
+});
 
 test("settings import validates file type, profile ports and required sections", () => {
   const file = {

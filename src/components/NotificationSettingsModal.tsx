@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Bell, X } from "lucide-react";
+import { Bell, LockKeyhole, X } from "lucide-react";
 import { SoundPicker } from "./SoundPicker";
 import { useQueryClient } from "@tanstack/react-query";
 import { mailApi, formatCommandError } from "../lib/tauriApi";
-import { readSettings, saveSettings, type SettingsFile } from "../lib/settingsFile";
+import { readBackup, readSettings, saveBackup, saveSettings, type SettingsFile } from "../lib/settingsFile";
 
 import type {
   NotificationScopeFilter,
@@ -12,6 +12,7 @@ import type {
 
 interface NotificationSettingsModalProps {
   open: boolean;
+  initialArchive: File | null;
   settings: NotificationSettings | null;
   isSaving: boolean;
   onSave: (settings: NotificationSettings) => Promise<void>;
@@ -38,6 +39,7 @@ function timeStrToMinutes(value: string, fallback: number): number {
 
 export function NotificationSettingsModal({
   open,
+  initialArchive,
   settings,
   isSaving,
   onSave,
@@ -52,6 +54,24 @@ export function NotificationSettingsModal({
   const [pending, setPending] = useState<SettingsFile | null>(null);
   const [notice, setNotice] = useState("");
   const picker = useRef<HTMLInputElement>(null);
+  const archivePicker = useRef<HTMLInputElement>(null);
+  const [backup, setBackup] = useState<File | "export" | null>(initialArchive);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const [password, setPassword] = useState("");
+  const [repeat, setRepeat] = useState("");
+  const [includeOauth, setIncludeOauth] = useState(false);
+  const exporting = backup === "export";
+  const passwordError = exporting && [...password.trim()].length < 12
+    ? "Введите минимум 12 символов."
+    : exporting && password !== repeat ? "Пароли не совпадают." : "";
+
+  const changeBackup = (mode: typeof backup) => {
+    setPassword("");
+    setRepeat("");
+    setIncludeOauth(false);
+    setNotice("");
+    setBackup(mode);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -67,6 +87,29 @@ export function NotificationSettingsModal({
     try { await operation(); }
     catch (err) { setNotice(formatCommandError(err)); }
     finally { setBusy(false); }
+  };
+
+  const runBackup = () => {
+    if (!backup || !password || passwordError || busy) return;
+    void transfer(async () => {
+      let summary: string;
+      let logins: string[];
+      if (backup === "export") {
+        const result = await mailApi.exportBackup(password, includeOauth);
+        saveBackup(result.archive);
+        summary = "Архив создан. Сохраните его отдельно от мастер-пароля.";
+        logins = result.requires_login;
+      } else {
+        const result = await mailApi.importBackup(password, await readBackup(backup));
+        summary = `Добавлено ящиков — ${result.added}. Уже подключено — ${result.existing}. Настройки применены.`;
+        logins = result.requires_login;
+        await cache.invalidateQueries();
+      }
+      changeBackup(null);
+      setNotice(logins.length
+        ? summary + " Потребуется вход через настройки ящика — " + logins.join(", ") + "."
+        : summary);
+    });
   };
 
   const [enabled, setEnabled] = useState(true);
@@ -122,8 +165,16 @@ export function NotificationSettingsModal({
     }
   }, [open, settings]);
 
+  useEffect(() => {
+    if (open && backup) {
+      passwordInput.current?.focus();
+      passwordInput.current?.scrollIntoView({ block: "center" });
+    }
+  }, [open, backup]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || backup || pending) return;
     setError(null);
     const threshold = Number.parseInt(stormThreshold, 10);
     if (Number.isNaN(threshold) || threshold < 1 || threshold > 100) {
@@ -161,10 +212,10 @@ export function NotificationSettingsModal({
       ref={dialogRef}
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (!busy && e.target === dialogRef.current) onClose();
       }}
       aria-labelledby={headingId}
       className="m-auto max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl"
@@ -180,6 +231,7 @@ export function NotificationSettingsModal({
           type="button"
           onClick={onClose}
           aria-label="Закрыть настройки уведомлений"
+          disabled={busy}
           className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
         >
           <X className="h-4 w-4" aria-hidden="true" />
@@ -335,8 +387,22 @@ export function NotificationSettingsModal({
         </div>
 
         <fieldset className="space-y-2 rounded-lg border border-slate-700 p-3" disabled={busy || isSaving || soundBusy}>
-          <legend className="px-1 font-medium">Перенос настроек</legend>
-          <p className="text-slate-400">Сохранённые настройки, серверы, правила, звуки, шаблоны, подписи, макросы и папки. Пароли, токены и письма в файл не входят. Автозапуск настраивается на каждом компьютере отдельно.</p>
+          <legend className="px-1 font-medium">Перенос на другой компьютер</legend>
+          {!pending && !backup && <>
+          <p className="flex items-center gap-1.5 font-medium"><LockKeyhole size={14}/>Ящики и настройки с паролями</p>
+          <p className="text-slate-400">Архив содержит сохранённые настройки, правила, звуки, шаблоны, подписи, макросы и пароли ящиков. Письма загрузятся при синхронизации. Автозапуск настраивается отдельно.</p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="rounded bg-blue-600 px-2.5 py-1.5 hover:bg-blue-500"
+              onClick={() => changeBackup("export")}>Создать архив</button>
+            <button type="button" className="rounded border border-slate-600 px-2.5 py-1.5 hover:bg-slate-800"
+              onClick={() => archivePicker.current?.click()}>Восстановить из архива…</button>
+            <input ref={archivePicker} hidden type="file" accept=".ambackup" onChange={e => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) changeBackup(file);
+            }}/>
+          </div>
+          <p className="border-t border-slate-700 pt-2 text-slate-400">Только настройки и адреса серверов без паролей и токенов</p>
           <div className="flex gap-2">
             <button type="button" className="rounded border border-slate-600 px-2 py-1 hover:bg-slate-800"
               onClick={() => void transfer(async () => saveSettings(await mailApi.exportSettings()))}>Экспорт в JSON</button>
@@ -349,6 +415,41 @@ export function NotificationSettingsModal({
               if (file) void transfer(async () => setPending(await readSettings(file)));
             }}/>
           </div>
+          </>}
+          {backup && <div className="space-y-2" onKeyDown={event => {
+            if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type === "password") {
+              event.preventDefault();
+              runBackup();
+            }
+          }}>
+            {exporting ? <>
+              <p>Задайте отдельный мастер-пароль для архива. Восстановить его нельзя.</p>
+              <label className="flex items-start gap-2">
+                <input type="checkbox" checked={includeOauth} onChange={e => setIncludeOauth(e.target.checked)}/>
+                Включить токены обновления OAuth, если это разрешено провайдером и организацией
+              </label>
+              {includeOauth && <p className="text-amber-200">Перед переносом закройте клиент на старом ПК. Провайдер может потребовать повторный вход. Секреты приложений OAuth остаются на старом ПК.</p>}
+            </> : <>
+              <p className="break-all font-medium">{backup.name}</p>
+              <p>Подключённые ящики сохранят свои серверы и пароли. Настройки и одноимённые записи обновятся.</p>
+              <p className="text-amber-200">Открывайте только свои архивы. Правила могут удалять письма, шаблоны — добавлять получателей.</p>
+            </>}
+            <label className="block">Мастер-пароль архива
+              <input ref={passwordInput} type="password" autoComplete={exporting ? "new-password" : "off"}
+                className="mt-1 block w-full rounded border border-slate-600 bg-slate-900 p-2"
+                value={password} onChange={e => setPassword(e.target.value)}/>
+            </label>
+            {exporting && <label className="block">Повторите мастер-пароль
+              <input type="password" autoComplete="new-password" value={repeat} onChange={e => setRepeat(e.target.value)}
+                className="mt-1 block w-full rounded border border-slate-600 bg-slate-900 p-2"/>
+            </label>}
+            {passwordError && <p className="text-amber-200">{passwordError}</p>}
+            <button type="button" disabled={!password || !!passwordError} onClick={runBackup}
+              className="mr-3 rounded bg-blue-600 px-3 py-1.5 disabled:opacity-50">
+              {exporting ? "Зашифровать и сохранить" : "Восстановить ящики и настройки"}
+            </button>
+            <button type="button" onClick={() => changeBackup(null)}>Назад</button>
+          </div>}
           {pending && <div className="space-y-2 rounded bg-slate-950 p-3">
             <p>Ящиков — {pending.accounts.length}, правил — {pending.rules.length}, шаблонов — {pending.templates.length}, подписей — {pending.signatures.length}.</p>
             <p className="text-amber-200">Импортируйте только свой файл. Настройки и одноимённые записи будут обновлены. Правила могут удалять письма, шаблоны могут добавлять получателей.</p>
@@ -376,13 +477,14 @@ export function NotificationSettingsModal({
           <button
             type="button"
             onClick={onClose}
+            disabled={busy}
             className="rounded-md border border-slate-700 px-3 py-1.5 font-medium text-slate-300 hover:bg-slate-800"
           >
             Отмена
           </button>
           <button
             type="submit"
-            disabled={isSaving || soundBusy || busy || Boolean(pending)}
+            disabled={isSaving || soundBusy || busy || Boolean(pending) || Boolean(backup)}
             className="rounded-md bg-blue-600 px-4 py-1.5 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
           >
             {isSaving ? "Сохранение..." : "Сохранить"}
