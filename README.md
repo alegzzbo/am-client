@@ -47,7 +47,7 @@
 
 ### Обновления
 
-Начиная с версии **0.1.6**, AM Client проверяет [GitHub Releases](https://github.com/alegzzbo/am-client/releases) при запуске и каждые шесть часов. Для ручной проверки нажмите **Обновления** внизу левой панели. Перед установкой завершите работу с письмом и подтвердите перезапуск.
+AM Client проверяет [GitHub Releases](https://github.com/alegzzbo/am-client/releases) при запуске и каждые шесть часов. Для ручной проверки нажмите **Обновления** внизу левой панели. Перед установкой завершите работу с письмом и подтвердите перезапуск.
 
 Клиент проверяет подпись установщика через [Tauri Updater](https://v2.tauri.app/plugin/updater/). Файлы `latest.json` и `.sig` предназначены для программы обновления. Портативную копию обновляйте распаковкой нового ZIP, если хотите сохранить режим без установки.
 
@@ -67,7 +67,7 @@
 | `src-tauri/src/commands/` | Команды приложения и интеграция с Windows |
 | `.github/workflows/build.yml` | Проверки, сборка x64 и публикация |
 
-Сборку выполняет [GitHub Actions](https://github.com/alegzzbo/am-client/actions/workflows/build.yml). Pull request и ручной запуск выполняют проверки. Для выпуска обновите версию в `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` и `src-tauri/tauri.conf.json`. Отправьте коммит в `main` вместе с тегом `vX.Y.Z`.
+Сборку выполняет [GitHub Actions](https://github.com/alegzzbo/am-client/actions/workflows/build.yml). Pull request и ручной запуск для ветки выполняют проверки. Для выпуска обновите версию в `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` и `src-tauri/tauri.conf.json`. Отправьте коммит в `main` и тег `vX.Y.Z`. Если GitHub пропустил событие создания тега, запустите `gh workflow run build.yml --ref vX.Y.Z` до публикации этого выпуска.
 
 После успешных проверок GitHub публикует установщик NSIS, ZIP, подпись, манифест обновления и контрольные суммы SHA-256. Закрытый ключ передаётся только на этапе сборки выпуска через секрет `TAURI_SIGNING_PRIVATE_KEY`.
 

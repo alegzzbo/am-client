@@ -686,9 +686,7 @@ pub fn move_message_to_folder(
     )?;
 
     recalculate_unread_count(conn, &source_folder_id)?;
-    if source_folder_id != target_folder_id {
-        recalculate_unread_count(conn, target_folder_id)?;
-    }
+    recalculate_unread_count(conn, target_folder_id)?;
 
     get_message_header(conn, message_id)
 }
