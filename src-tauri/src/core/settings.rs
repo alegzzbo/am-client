@@ -80,7 +80,7 @@ fn remap(id: &mut Option<String>, map: &HashMap<String, String>) -> CoreResult<(
 }
 
 /// Run inside a single transaction. Match by mailbox and name, never trust imported row IDs.
-pub fn import(conn: &Connection, mut file: Settings) -> CoreResult<()> {
+pub fn import(conn: &Connection, file: Settings) -> CoreResult<()> {
     if file.format != "am-client-settings-v1" || file.preferences.scope_id != "global" {
         return Err(CoreError::InvalidInput(
             "Неизвестный формат настроек".into(),
