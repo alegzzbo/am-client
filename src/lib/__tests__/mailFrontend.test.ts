@@ -1,6 +1,62 @@
 import test from "node:test";
+import { Virtualizer } from "@tanstack/react-virtual";
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
+import { hasCalendarData, messageFromWindow, readDelay, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { useMailStore } from "../../store/useMailStore.ts";
+
+test("reader stays on its message and the main composer survives navigation", () => {
+  assert.equal(messageFromWindow("main"), null);
+  assert.equal(messageFromWindow("message-a_1-2"), "a_1-2");
+  assert.equal(messageFromWindow("message-../xyz"), null);
+  assert.equal(shouldOpenSeparate(null, false, "next"), false);
+  assert.equal(shouldOpenSeparate(null, true, "next"), true);
+  assert.equal(shouldOpenSeparate("held", false, "next"), true);
+  assert.equal(shouldOpenSeparate("held", false, "held"), false);
+  assert.equal(hasCalendarData(null), false);
+});
+
+test("only unread lists need a pause before marking a preview as read", () => {
+  assert.ok(readDelay(null, true, "") >= 500);
+  assert.ok(readDelay(null, false, "Венюк IS:UNREAD") >= 500);
+  assert.equal(readDelay(null, false, "subject:hello"), 0);
+  assert.equal(readDelay("abc", true, "is:unread"), 0);
+});
+
+test("undo restores the queued sender, draft id, files and receipt request", () => {
+  const files = [{filename: "test.txt", content_type: "text/plain", data: [1,2]}];
+  const draft = undoDraft({
+    mode: "reply", accountId: "a", draftId: null, to: "a@example.org", cc: "", bcc: "",
+    subject: "hello", html: "", inReplyTo: null, references: null,
+  }, {
+    account_id: "a", draft_message_id: "m", email: {
+      from: "b@example.org", to: ["a@example.org"], cc: [], bcc: [], subject: "hello",
+      text_html: "<p>text</p>", attachments: files, read_receipt_to: "b@example.org",
+    },
+  });
+  assert.equal(draft.draftId, "m");
+  assert.equal(draft.html, "<p>text</p>");
+  assert.equal(draft.accountId, "a");
+  assert.equal(draft.attachments, files);
+  assert.equal(draft.requestReadReceipt, true);
+});
+
+test("a late undo never overwrites a newer reply", () => {
+  const { openComposer, restoreCancelledDraft, closeComposer } = useMailStore.getState();
+  const draft = {
+    mode: "reply" as const, accountId: "a", draftId: null, to: "", cc: "", bcc: "",
+    subject: "current", html: "<p>text</p>", inReplyTo: null, references: null,
+  };
+  openComposer(draft);
+  const session = useMailStore.getState().composerSession;
+  restoreCancelledDraft({ ...draft, subject: "cancelled" });
+  assert.equal(useMailStore.getState().composer, draft);
+  closeComposer();
+  assert.equal(useMailStore.getState().composer?.subject, "cancelled");
+  assert.ok(useMailStore.getState().composerSession > session);
+  closeComposer();
+  assert.equal(useMailStore.getState().composer, null);
+});
 
 test("folder drops move only visible selected messages outside the destination", () => {
   const rows = [{id: "a", folder_id: "f"}, {id: "b", folder_id: "g"}];
@@ -58,6 +114,8 @@ import {
 import { buildSafeEmailSrcDoc } from "../htmlSanitizer.ts";
 import {
   buildThreadList,
+  MESSAGE_ROW_HEIGHT,
+  previewBlocks,
   computeRangeSelection,
   extractCurrentRecipientToken,
   extractEmailAddress,
@@ -160,6 +218,32 @@ test("address parsing and recipient splitting handle Cyrillic and mixed formats"
   );
   assert.equal(formatBytes(512), "512 Б");
   assert.equal(formatBytes(2048), "2.0 КБ");
+});
+
+test("one jump to the bottom reaches the last row without fetching intervening blocks", () => {
+  const messages = Array.from({ length: 20_003 }, (_, i) =>
+    makeMessage({ id: String(i), thread_id: String(Math.floor(i / 2)), date_ts: 20_003 - i }));
+  for (const threaded of [false, true]) {
+    const ids = buildThreadList(messages, threaded).map(item => item.representative.id);
+    assert.equal(ids.length, threaded ? 10_002 : 20_003);
+    const height = 768;
+    const atOffset = (initialOffset: number) => new Virtualizer({
+      count: ids.length, estimateSize: () => MESSAGE_ROW_HEIGHT, overscan: 10,
+      getScrollElement: () => null, initialRect: { width: 370, height }, initialOffset,
+      observeElementRect: () => {}, observeElementOffset: () => {}, scrollToFn: () => {},
+    });
+    const total = atOffset(0).getTotalSize();
+    const end = atOffset(total - height);
+    const rows = end.getVirtualItems();
+    const last = rows[rows.length - 1];
+    assert.equal(last.index, ids.length - 1);
+    assert.equal(last.end, total);
+    const requested = previewBlocks(ids, rows[0].index, last.index).flat();
+    assert.equal(requested[requested.length - 1], "20002");
+    assert.ok(requested.length <= 160);
+    assert.equal(end.getTotalSize(), total);
+  }
+  assert.deepEqual(previewBlocks([], -1, -1), []);
 });
 
 test("buildThreadList groups messages by thread_id and orders pinned threads first", () => {

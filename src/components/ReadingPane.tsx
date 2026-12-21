@@ -14,6 +14,7 @@ import {
   Lock,
   Mail,
   MailOpen,
+  Maximize2,
   MapPin,
   Paperclip,
   Pin,
@@ -54,6 +55,7 @@ import { HighlightText } from "./HighlightText";
 import { SafeHtmlFrame } from "./SafeHtmlFrame";
 
 interface ReadingPaneProps {
+  onPopOut?: (messageId: string) => void;
   detail: MessageDetail | null;
   isLoading: boolean;
   folders: Folder[];
@@ -101,6 +103,7 @@ interface ReadingPaneProps {
 }
 
 export function ReadingPane({
+  onPopOut,
   detail,
   isLoading,
   folders,
@@ -189,6 +192,13 @@ export function ReadingPane({
     <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
       {/* Action Toolbar */}
       <header className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/70 px-4 py-2">
+        {onPopOut && (
+          <button type="button" onClick={() => onPopOut(header.id)}
+            title="Открыть в отдельном окне (Enter)" aria-label="Открыть в отдельном окне"
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 px-2 py-1.5 text-xs text-blue-200 hover:bg-slate-800">
+            <Maximize2 size={14}/> В окно
+          </button>
+        )}
         <button
           type="button"
           onClick={() => onReply(detail)}

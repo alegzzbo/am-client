@@ -164,6 +164,14 @@ export interface MessageHeader {
   raw_size: number;
 }
 
+export type MessageIndexEntry = Pick<MessageHeader,
+  "id" | "folder_id" | "thread_id" | "date_ts" | "is_read" | "is_flagged" | "is_pinned" | "has_attachments"
+>;
+
+export type MessagePreview = Pick<MessageHeader,
+  "id" | "subject" | "from_addr" | "snippet" | "snoozed_until_ts"
+> & { match_snippet: string | null };
+
 export interface MessageBody {
   message_id: string;
   text_plain: string | null;
@@ -808,6 +816,8 @@ export type QuickFilter = "all" | "unread" | "flagged" | "attachments" | "pinned
 export type ComposerMode = "new" | "reply" | "forward";
 
 export interface ComposerDraft {
+  attachments?: OutgoingAttachment[];
+  requestReadReceipt?: boolean;
   attachedMessage?: { id: string; subject: string };
   mode: ComposerMode;
   accountId: string;

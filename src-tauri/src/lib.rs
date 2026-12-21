@@ -81,6 +81,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if !state.is_quitting() {
@@ -107,7 +110,10 @@ pub fn run() {
             commands::mail::list_folders,
             commands::mail::list_messages,
             commands::mail::search_messages,
+            commands::mail::message_index,
+            commands::mail::message_previews,
             commands::mail::get_message_detail,
+            commands::mail::open_message_window,
             commands::mail::list_thread_messages,
             commands::mail::save_draft,
             commands::mail::get_attachment,

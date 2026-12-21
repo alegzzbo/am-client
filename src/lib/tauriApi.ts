@@ -29,6 +29,8 @@ import type {
   MessageCryptoStatus,
   MessageDetail,
   MessageHeader,
+  MessageIndexEntry,
+  MessagePreview,
   MessagePage,
   NewMessagesEvent,
   NewSavedSearch,
@@ -137,8 +139,14 @@ export const mailApi = {
     invoke<MessagePage>("list_messages", { request }),
   searchMessages: (request: SearchMessagesRequest) =>
     invoke<SearchHit[]>("search_messages", { request }),
+  messageIndex: (request: SearchMessagesRequest, folders: string[]) =>
+    invoke<MessageIndexEntry[]>("message_index", { request, folders }),
+  messagePreviews: (ids: string[], query: string) =>
+    invoke<MessagePreview[]>("message_previews", { ids, query }),
   getMessageDetail: (messageId: string) =>
     invoke<MessageDetail>("get_message_detail", { messageId }),
+  openMessageWindow: (messageId: string) =>
+    invoke<void>("open_message_window", { messageId }),
   listThreadMessages: (accountId: string, threadId: string) =>
     invoke<MessageHeader[]>("list_thread_messages", { accountId, threadId }),
   saveDraft: (request: SaveDraftRequest) =>

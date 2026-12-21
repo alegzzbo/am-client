@@ -77,7 +77,7 @@ export function ComposerPane({
   templates,
   signatures,
   contactSuggestions,
-  isSending,
+  isSending: queued,
   onUpdateDraft,
   onSaveDraft,
   onSend,
@@ -88,12 +88,17 @@ export function ComposerPane({
   const [showCcBcc, setShowCcBcc] = useState(
     draft.cc.trim().length > 0 || draft.bcc.trim().length > 0,
   );
-  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>(draft.attachments ?? []);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const sending = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const isSending = submitting || queued;
+  const saving = useRef<Promise<string | null> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
   const [showTemplateMenu, setShowTemplateMenu] = useState(false);
   const [showSignatureMenu, setShowSignatureMenu] = useState(false);
-  const [requestReadReceipt, setRequestReadReceipt] = useState(false);
+  const [requestReadReceipt, setRequestReadReceipt] = useState(draft.requestReadReceipt ?? false);
   const [showSendLater, setShowSendLater] = useState(false);
   const [sendLaterInput, setSendLaterInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -128,7 +133,7 @@ export function ComposerPane({
 
     saveTimerRef.current = setTimeout(() => {
       if (editor.isDestroyed) return;
-      void onSaveDraft({
+      const request: SaveDraftRequest = {
         account_id: account.id,
         draft_id: draft.draftId,
         to: parseRecipientInput(draft.to),
@@ -138,7 +143,13 @@ export function ComposerPane({
         subject: draft.subject,
         text_plain: editor?.getText() ?? "",
         text_html: editor?.getHTML() ?? draft.html,
-      }).then((savedId) => {
+      };
+      const previous = saving.current;
+      const save = previous
+        ? previous.then((id) => onSaveDraft({ ...request, draft_id: id ?? request.draft_id }))
+        : onSaveDraft(request);
+      saving.current = save;
+      void save.then((savedId) => {
         if (editor.isDestroyed) return;
         if (savedId && savedId !== draft.draftId) {
           onUpdateDraft({ draftId: savedId });
@@ -162,17 +173,25 @@ export function ComposerPane({
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const loaded: OutgoingAttachment[] = [];
-    for (const file of Array.from(files)) {
-      const buf = await file.arrayBuffer();
-      loaded.push({
-        filename: file.name,
-        content_type: file.type || "application/octet-stream",
-        data: Array.from(new Uint8Array(buf)),
-      });
+    setLoadingFiles(true);
+    setError(null);
+    try {
+      const loaded: OutgoingAttachment[] = [];
+      for (const file of Array.from(files)) {
+        const buf = await file.arrayBuffer();
+        loaded.push({
+          filename: file.name,
+          content_type: file.type || "application/octet-stream",
+          data: Array.from(new Uint8Array(buf)),
+        });
+      }
+      setAttachments((prev) => [...prev, ...loaded]);
+    } catch (err) {
+      setError("Не удалось прикрепить файлы. " + formatCommandError(err));
+    } finally {
+      setLoadingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
-    setAttachments((prev) => [...prev, ...loaded]);
-    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleSubmit = async (
@@ -180,7 +199,7 @@ export function ComposerPane({
     scheduledSendAtTs?: number | null,
   ) => {
     e?.preventDefault();
-    if (!editor || editor.isDestroyed || isSending) return;
+    if (!editor || editor.isDestroyed || isSending || loadingFiles || sending.current) return;
     setError(null);
 
     const { to, cc, bcc } = uniqueRecipients(draft.to, draft.cc, draft.bcc);
@@ -191,11 +210,15 @@ export function ComposerPane({
     }
 
     const fromFormatted = senderAddress(account.email, account.display_name);
-
+    sending.current = true;
+    setSubmitting(true);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     try {
+      const draftId = (await saving.current) ?? draft.draftId;
+      if (editor.isDestroyed) return;
       await onSend({
         account_id: account.id,
-        draft_message_id: draft.draftId,
+        draft_message_id: draftId,
         attached_message_id: draft.attachedMessage?.id ?? null,
         send_at_ts: scheduledSendAtTs ?? null,
         email: {
@@ -215,6 +238,9 @@ export function ComposerPane({
       });
     } catch (err) {
       setError(formatCommandError(err));
+    } finally {
+      sending.current = false;
+      setSubmitting(false);
     }
   };
 
@@ -240,6 +266,7 @@ export function ComposerPane({
         <button
           type="button"
           onClick={onClose}
+          disabled={isSending}
           aria-label="Закрыть редактор"
           className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
         >
@@ -248,6 +275,7 @@ export function ComposerPane({
       </header>
 
       <form
+        inert={isSending}
         onSubmit={handleSubmit}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
@@ -553,10 +581,11 @@ export function ComposerPane({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
+              disabled={isSending || loadingFiles}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
             >
               <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Прикрепить</span>
+              <span>{loadingFiles ? "Чтение файлов…" : "Прикрепить"}</span>
             </button>
           </div>
         </div>
@@ -635,6 +664,7 @@ export function ComposerPane({
             <button
               type="button"
               onClick={onClose}
+              disabled={isSending}
               className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
             >
               Отмена
@@ -642,7 +672,7 @@ export function ComposerPane({
 
             <button
               type="button"
-              disabled={isSending}
+              disabled={isSending || loadingFiles}
               onClick={() => setShowSendLater((v) => !v)}
               aria-expanded={showSendLater}
               title="Отложенная отправка (Send Later)"
@@ -723,7 +753,7 @@ export function ComposerPane({
 
             <button
               type="submit"
-              disabled={isSending || !editor}
+              disabled={isSending || loadingFiles || !editor}
               className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-500 disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />

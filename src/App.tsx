@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { hasCalendarData, readDelay, shouldOpenSeparate, undoDraft } from "./lib/reader";
 import { mailboxViews } from "./lib/mailboxView";
 
 import type { ExecutablePaletteItem } from "./components/CommandPaletteModal";
@@ -75,7 +77,7 @@ import {
   mailApi,
   subscribeToMailEvents,
 } from "./lib/tauriApi";
-import { useMailStore } from "./store/useMailStore";
+import { useMailStore, type PendingUndoSend } from "./store/useMailStore";
 import type {
   AllAttachmentItem,
   Attachment,
@@ -101,9 +103,7 @@ import type {
   UpsertMailRuleRequest,
 } from "./types/mail";
 
-const PAGE_STEP = 100;
-
-export function App() {
+export function App({ readerId = null }: { readerId?: string | null }) {
   const queryClient = useQueryClient();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -126,9 +126,9 @@ export function App() {
   const tauriReady = isTauriRuntime();
 
   const {
-    activeAccountId,
-    activeFolderId,
-    selectedMessageId,
+    activeAccountId: mailboxAccountId,
+    activeFolderId: mailboxFolderId,
+    selectedMessageId: mailboxMessageId,
     selectedMessageIds,
     selectionAnchorId,
     searchQuery,
@@ -195,6 +195,42 @@ export function App() {
     setPendingUndoSend,
   } = useMailStore();
 
+  const selectedMessageId = readerId ?? mailboxMessageId;
+  const detailQuery = useQuery({
+    queryKey: ["messageDetail", selectedMessageId],
+    queryFn: () => mailApi.getMessageDetail(selectedMessageId!),
+    retry: false,
+    enabled: tauriReady && Boolean(selectedMessageId),
+  });
+  const removed = (detailQuery.error as { code?: string } | null)?.code === "not_found";
+  const selectedDetail = removed ? null : detailQuery.data ?? null;
+  const activeAccountId = readerId ? selectedDetail?.header.account_id ?? composer?.accountId ?? null : mailboxAccountId;
+  const activeFolderId = readerId ? selectedDetail?.header.folder_id ?? null : mailboxFolderId;
+  const openingWindows = useRef(new Set<string>());
+  const popOut = useCallback(async (id: string) => {
+    if (openingWindows.current.has(id)) return;
+    openingWindows.current.add(id);
+    try { await mailApi.openMessageWindow(id); }
+    catch (err) { showToast("error", formatCommandError(err)); }
+    finally { openingWindows.current.delete(id); }
+  }, [showToast]);
+  useEffect(() => {
+    if (!readerId && removed) setSelectedMessage(null);
+  }, [readerId, removed, setSelectedMessage]);
+
+  useEffect(() => {
+    if (!readerId) return;
+    const listener = getCurrentWindow().onCloseRequested((event) => {
+      const state = useMailStore.getState();
+      if (state.composer && !window.confirm("Закрыть окно с незавершённым письмом? Несохранённые изменения могут быть потеряны.")) {
+        event.preventDefault();
+      } else if (state.pendingUndoSend && !window.confirm("Письмо в очереди. Закрыть окно и продолжить отправку?")) {
+        event.preventDefault();
+      }
+    });
+    return () => { void listener.then(stop => stop()); };
+  }, [readerId]);
+
   // Debounce search query to avoid hammering SQLite FTS5 on every keystroke.
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchQuery.trim()), 180);
@@ -231,6 +267,10 @@ export function App() {
   const handleDesktopNotification = useCallback(
     (event: DesktopNotificationEvent, activated = false) => {
       const openTarget = () => {
+        if (useMailStore.getState().composer && event.message_id) {
+          void popOut(event.message_id);
+          return;
+        }
         if (tauriReady) {
           void mailApi.focusMainWindow();
         }
@@ -239,7 +279,6 @@ export function App() {
         if (event.message_id) {
           setSelectedMessage(event.message_id);
         }
-        closeComposer();
       };
 
       if (activated) {
@@ -287,7 +326,7 @@ export function App() {
       setActiveAccount,
       setActiveFolder,
       setSelectedMessage,
-      closeComposer,
+      popOut,
       showToast,
     ],
   );
@@ -296,39 +335,45 @@ export function App() {
   useEffect(() => {
     let cleanup: (() => void) | undefined;
     let mounted = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      timer = undefined;
+      const keys = readerId
+        ? ["folders", "messageDetail", "threadMessages"]
+        : ["folders", "messages", "search", "messagePreviews", "messageDetail", "threadMessages", "syncStatus"];
+      for (const key of keys) void queryClient.invalidateQueries({ queryKey: [key] });
+    };
+    const scheduleRefresh = (finished = false) => {
+      if (!mounted) return;
+      if (finished) clearTimeout(timer);
+      if (finished || !timer) timer = setTimeout(refresh, finished ? 150 : 1500);
+    };
+    const activeMailbox = () => readerId
+      ? queryClient.getQueryData<MessageDetail>(["messageDetail", readerId])?.header.account_id
+      : useMailStore.getState().activeAccountId;
 
     void subscribeToMailEvents({
       onSyncProgress: (event) => {
-        setSyncProgress(event);
-        if (event.stage === "downloading" && event.fetched_messages % 250 < 50) {
-          void queryClient.invalidateQueries({ queryKey: ["messages"] });
-          void queryClient.invalidateQueries({ queryKey: ["search"] });
-        }
-        if (event.stage === "folders_synced" || event.stage === "folder_synced" || event.stage === "completed") {
-          if (event.stage !== "folders_synced") {
-            void queryClient.invalidateQueries({ queryKey: ["messageDetail"] });
-            void queryClient.invalidateQueries({ queryKey: ["threadMessages"] });
-          }
-          void queryClient.invalidateQueries({ queryKey: ["folders"] });
-          void queryClient.invalidateQueries({ queryKey: ["messages"] });
-          void queryClient.invalidateQueries({ queryKey: ["search"] });
-          void queryClient.invalidateQueries({ queryKey: ["syncStatus"] });
+        if (!readerId) setSyncProgress(event);
+        if (event.account_id !== activeMailbox()) return;
+        if (event.stage === "completed" || event.stage === "failed") {
+          scheduleRefresh(true);
+        } else if (!readerId && (event.stage === "folders_synced" || event.stage === "folder_synced" ||
+              (event.stage === "downloading" && event.fetched_messages % 250 < 50))) {
+          scheduleRefresh();
         }
       },
-      onNewMessages: () => {
-        void queryClient.invalidateQueries({ queryKey: ["folders"] });
-        void queryClient.invalidateQueries({ queryKey: ["messages"] });
+      onNewMessages: readerId ? undefined : (event) => {
+        if (event.account_id === activeMailbox()) scheduleRefresh();
       },
-      onQueueUpdated: () => {
-        void queryClient.invalidateQueries({ queryKey: ["syncStatus"] });
+      onQueueUpdated: readerId ? undefined : (event) => {
+        if (event.account_id === activeMailbox()) void queryClient.invalidateQueries({ queryKey: ["syncStatus"] });
       },
-      onSyncError: (event) => {
+      onSyncError: readerId ? undefined : (event) => {
         showToast("error", `Ошибка синхронизации: ${event.message}`);
       },
-      onNotificationClick: (event) => handleDesktopNotification(event, true),
-      onDesktopNotification: (event) => {
-        handleDesktopNotification(event);
-      },
+      onNotificationClick: readerId ? undefined : (event) => handleDesktopNotification(event, true),
+      onDesktopNotification: readerId ? undefined : handleDesktopNotification,
     }).then((unlisten) => {
       if (mounted) {
         cleanup = unlisten;
@@ -339,9 +384,10 @@ export function App() {
 
     return () => {
       mounted = false;
+      clearTimeout(timer);
       cleanup?.();
     };
-  }, [queryClient, setSyncProgress, showToast, handleDesktopNotification]);
+  }, [queryClient, setSyncProgress, showToast, handleDesktopNotification, readerId]);
 
   // Queries
   const accountsQuery = useQuery({
@@ -357,6 +403,7 @@ export function App() {
 
   // Auto-select first account on load.
   useEffect(() => {
+    if (readerId || !accountsQuery.isSuccess) return;
     if (accounts.length === 0) {
       if (activeAccountId !== null) setActiveAccount(null);
       return;
@@ -364,10 +411,12 @@ export function App() {
     if (!activeAccountId || !accounts.some((a) => a.id === activeAccountId)) {
       setActiveAccount(accounts[0].id);
     }
-  }, [accounts, activeAccountId, setActiveAccount]);
+  }, [accounts, activeAccountId, setActiveAccount, readerId, accountsQuery.isSuccess]);
 
   const activeAccount =
     accounts.find((a) => a.id === activeAccountId) ?? null;
+  const senderId = composer?.accountId ?? activeAccountId;
+  const senderAccount = accounts.find(account => account.id === senderId);
 
   const foldersQuery = useQuery({
     queryKey: ["folders", activeAccountId],
@@ -381,6 +430,7 @@ export function App() {
 
   // Auto-select Inbox (or first folder) when switching accounts.
   useEffect(() => {
+    if (readerId || !foldersQuery.isSuccess) return;
     if (folders.length === 0) {
       if (activeFolderId !== null) setActiveFolder(null);
       return;
@@ -390,64 +440,26 @@ export function App() {
         ?? folders.find((f) => f.folder_type === "inbox") ?? folders[0];
       setActiveFolder(inbox.id);
     }
-  }, [folders, activeFolderId, setActiveFolder]);
+  }, [folders, activeFolderId, setActiveFolder, readerId, foldersQuery.isSuccess]);
 
   const filterFlags = quickFilterToFlags(quickFilter);
   const isSearchActive = debouncedQuery.length > 0;
 
   const globalSearch = /(?:^|\s)(?:in|tag|label):/i.test(debouncedQuery);
-  const sources = globalSearch || !memberIds.length ? [null] : memberIds;
-  const listQuery = useInfiniteQuery({
+  const listQuery = useQuery({
     queryKey: [isSearchActive ? "search" : "messages", activeAccountId, activeFolderId, quickFilter, debouncedQuery, memberIds],
-    initialPageParam: sources.map(() => 0),
-    enabled: tauriReady && Boolean(isSearchActive ? activeAccountId : activeFolderId),
-    queryFn: async ({ pageParam }) => {
-      const pages = await Promise.all(sources.map(async (folder_id, source) => {
-        const params = { ...filterFlags, limit: PAGE_STEP + 1, offset: pageParam[source] };
-        if (isSearchActive) {
-          const hits = await mailApi.searchMessages({
-            ...params, query: debouncedQuery, account_id: activeAccountId, folder_id,
-          });
-          return { hits, total: hits.length };
-        }
-        const page = await mailApi.listMessages({ ...params, folder_id: folder_id! });
-        return { total: page.total, hits: page.items.map((message) => ({
-          message, match_snippet: null, rank: -Number(message.is_pinned),
-        })) };
-      }));
-      // Merged folders consume different numbers of rows from each local source.
-      const merged = pages.flatMap((page, source) => page.hits.map(hit => ({ ...hit, source })))
-        .sort((a, b) => a.rank - b.rank || b.message.date_ts - a.message.date_ts);
-      const hits = merged.slice(0, PAGE_STEP);
-      const next = [...pageParam];
-      for (const hit of hits) next[hit.source]++;
-      return {
-        hits, total: pages.reduce((sum, page) => sum + page.total, 0),
-        next: merged.length > PAGE_STEP ? next : undefined,
-      };
-    },
-    getNextPageParam: page => page.next,
+    enabled: tauriReady && !readerId && Boolean(isSearchActive ? activeAccountId : activeFolderId),
+    refetchOnWindowFocus: false,
+    gcTime: 30_000,
+    queryFn: () => mailApi.messageIndex({
+      ...filterFlags, query: debouncedQuery, account_id: activeAccountId,
+    }, globalSearch ? [] : memberIds),
   });
 
-  const listItems = useMemo(() => {
-    const hits = listQuery.data?.pages.flatMap(page => page.hits) ?? [];
-    const unique = new Map(hits.map(hit => [hit.message.id, hit.message]));
-    const snippets = new Map(hits.map(hit => [hit.message.id, hit.match_snippet]));
-    return buildThreadList([...unique.values()], threadMode, snippets);
-  }, [listQuery.data, threadMode]);
-
-  const detailQuery = useQuery({
-    queryKey: ["messageDetail", selectedMessageId],
-    queryFn: () => mailApi.getMessageDetail(selectedMessageId!),
-    retry: false,
-    enabled: tauriReady && Boolean(selectedMessageId),
-  });
-
-  const removed = (detailQuery.error as { code?: string } | null)?.code === "not_found";
-  useEffect(() => {
-    if (removed) setSelectedMessage(null);
-  }, [removed, setSelectedMessage]);
-  const selectedDetail = removed ? null : detailQuery.data ?? null;
+  const listItems = useMemo(
+    () => buildThreadList(listQuery.data ?? [], threadMode),
+    [listQuery.data, threadMode],
+  );
 
   const threadQuery = useQuery({
     queryKey: [
@@ -470,7 +482,7 @@ export function App() {
   const syncStatusQuery = useQuery({
     queryKey: ["syncStatus", activeAccountId],
     queryFn: () => mailApi.getSyncStatus(activeAccountId!),
-    enabled: tauriReady && Boolean(activeAccountId),
+    enabled: tauriReady && !readerId && Boolean(activeAccountId),
     refetchInterval: 30_000,
   });
 
@@ -489,13 +501,13 @@ export function App() {
   const savedSearchesQuery = useQuery({
     queryKey: ["savedSearches", activeAccountId],
     queryFn: () => mailApi.listSavedSearches(activeAccountId),
-    enabled: tauriReady,
+    enabled: tauriReady && !readerId,
   });
 
   const tagsQuery = useQuery({
     queryKey: ["tags", activeAccountId],
     queryFn: () => mailApi.listTags(activeAccountId),
-    enabled: tauriReady,
+    enabled: tauriReady && Boolean(activeAccountId),
   });
 
   const messageTagsQuery = useQuery({
@@ -507,7 +519,7 @@ export function App() {
   const templatesQuery = useQuery({
     queryKey: ["replyTemplates"],
     queryFn: () => mailApi.listReplyTemplates(null),
-    enabled: tauriReady,
+    enabled: tauriReady && Boolean(composer || templatesModalOpen),
   });
 
   const signaturesQuery = useQuery({
@@ -519,17 +531,17 @@ export function App() {
   const activeTemplates = useMemo(
     () =>
       (templatesQuery.data ?? []).filter(
-        (t) => !t.account_id || t.account_id === activeAccountId,
+        (t) => !t.account_id || t.account_id === senderId,
       ),
-    [templatesQuery.data, activeAccountId],
+    [templatesQuery.data, senderId],
   );
 
   const activeSignatures = useMemo(
     () =>
       (signaturesQuery.data ?? []).filter(
-        (s) => s.account_id === activeAccountId,
+        (s) => s.account_id === senderId,
       ),
-    [signaturesQuery.data, activeAccountId],
+    [signaturesQuery.data, senderId],
   );
 
   const selectedSenderEmail = selectedDetail
@@ -551,9 +563,9 @@ export function App() {
   });
 
   const contactSuggestionsQuery = useQuery({
-    queryKey: ["contactSuggestions", activeAccountId],
-    queryFn: () => mailApi.suggestContacts(null, activeAccountId, 120),
-    enabled: tauriReady,
+    queryKey: ["contactSuggestions", senderId],
+    queryFn: () => mailApi.suggestContacts(null, senderId, 120),
+    enabled: tauriReady && (!readerId || Boolean(composer)),
     staleTime: 60_000,
   });
 
@@ -566,13 +578,15 @@ export function App() {
   const messageIcsQuery = useQuery({
     queryKey: ["messageIcs", selectedMessageId],
     queryFn: () => mailApi.parseMessageIcs(selectedMessageId!),
-    enabled: tauriReady && Boolean(selectedMessageId),
+    enabled: tauriReady && hasCalendarData(selectedDetail),
+    staleTime: 300_000,
   });
 
   const messageCryptoQuery = useQuery({
     queryKey: ["messageCrypto", selectedMessageId],
     queryFn: () => mailApi.inspectMessageCrypto(selectedMessageId!),
     enabled: tauriReady && Boolean(selectedMessageId),
+    staleTime: 300_000,
   });
 
   const tasksQuery = useQuery({
@@ -590,13 +604,13 @@ export function App() {
   const quickActionsQuery = useQuery({
     queryKey: ["quickActions", activeAccountId],
     queryFn: () => mailApi.listQuickActions(activeAccountId),
-    enabled: tauriReady,
+    enabled: tauriReady && Boolean(activeAccountId),
   });
 
   const watchedThreadsQuery = useQuery({
     queryKey: ["watchedThreads", activeAccountId],
     queryFn: () => mailApi.listWatchedThreads(activeAccountId),
-    enabled: tauriReady,
+    enabled: tauriReady && Boolean(activeAccountId),
   });
 
   const highlightTerms = useMemo(
@@ -618,6 +632,7 @@ export function App() {
 
   // Mutations
   const invalidateMailData = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["messagePreviews"] });
     void queryClient.invalidateQueries({ queryKey: ["folders"] });
     void queryClient.invalidateQueries({ queryKey: ["messages"] });
     void queryClient.invalidateQueries({ queryKey: ["search"] });
@@ -627,6 +642,26 @@ export function App() {
     void queryClient.invalidateQueries({ queryKey: ["tags"] });
     void queryClient.invalidateQueries({ queryKey: ["messageTags"] });
   }, [queryClient]);
+
+  // Every WebView has its own React Query cache. Exchange invalidation signals
+  // only, without sending mail bodies, recipients or attachment data.
+  useEffect(() => {
+    if (!tauriReady || typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel("am-client-mail");
+    const unsubscribe = queryClient.getMutationCache().subscribe(event => {
+      if (event.type === "updated" && event.action.type === "success") {
+        channel.postMessage("changed");
+      }
+    });
+    channel.onmessage = event => {
+      if (event.data !== "changed") return;
+      invalidateMailData();
+      for (const key of ["replyTemplates", "signatures", "accounts", "quickActions", "watchedThreads"]) {
+        void queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    };
+    return () => { unsubscribe(); channel.close(); };
+  }, [tauriReady, queryClient, invalidateMailData]);
 
   const createAccountMut = useMutation({
     mutationFn: (req: CreateAccountRequest) => mailApi.createAccount(req),
@@ -688,6 +723,27 @@ export function App() {
     onError: (err) => showToast("error", formatCommandError(err)),
   });
 
+  const openedMessage = useRef<string | null>(null);
+  const markRead = toggleReadMut.mutate;
+  const delay = readDelay(readerId, filterFlags.unread_only, debouncedQuery);
+  const isRead = selectedDetail?.header.is_read;
+  useEffect(() => {
+    if (!selectedMessageId || isRead === undefined) {
+      openedMessage.current = null;
+      return;
+    }
+    if (openedMessage.current === selectedMessageId) return;
+    if (isRead) {
+      openedMessage.current = selectedMessageId;
+      return;
+    }
+    const timer = setTimeout(() => {
+      openedMessage.current = selectedMessageId;
+      markRead({ id: selectedMessageId, isRead: true });
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [selectedMessageId, isRead, delay, markRead]);
+
   const toggleFlagMut = useMutation({
     mutationFn: ({ id, isFlagged }: { id: string; isFlagged: boolean }) =>
       mailApi.setMessageFlagged(id, isFlagged),
@@ -744,6 +800,7 @@ export function App() {
   });
 
   const sendEmailMut = useMutation({
+    gcTime: 0,
     mutationFn: (req: SendEmailRequest) => mailApi.sendEmail(req),
     onSuccess: (queuedItem, variables) => {
       if (variables.send_at_ts) {
@@ -755,7 +812,7 @@ export function App() {
       } else if (composer && queuedItem.next_retry_at && queuedItem.next_retry_at * 1000 > Date.now()) {
         setPendingUndoSend({
           queueItemId: queuedItem.id,
-          draft: composer,
+          draft: undoDraft(composer, variables),
           expiresAtMs: queuedItem.next_retry_at * 1000,
         });
       } else {
@@ -770,21 +827,25 @@ export function App() {
   });
 
   const cancelSendMut = useMutation({
-    mutationFn: (queueItemId: string) => mailApi.cancelPendingSend(queueItemId),
-    onSuccess: (res) => {
-      const pending = pendingUndoSend;
-      setPendingUndoSend(null);
-      if (res.cancelled && pending) {
-        openComposer(pending.draft);
-        showToast("info", "Отправка отменена — письмо возвращено в редактор");
+    gcTime: 0,
+    mutationFn: (pending: PendingUndoSend) => mailApi.cancelPendingSend(pending.queueItemId),
+    onSuccess: (res, pending) => {
+      if (res.cancelled) {
+        const state = useMailStore.getState();
+        state.restoreCancelledDraft(pending.draft);
+        showToast("info", state.composer
+          ? "Отправка отменена. Черновик откроется после завершения текущего письма."
+          : "Отправка отменена. Письмо возвращено в редактор.");
       } else {
         showToast("info", "Письмо уже передано на отправку");
       }
       invalidateMailData();
     },
-    onError: (err) => {
-      setPendingUndoSend(null);
-      showToast("error", formatCommandError(err));
+    onError: (err) => showToast("error", formatCommandError(err)),
+    onSettled: (res, _err, pending) => {
+      if (res && useMailStore.getState().pendingUndoSend?.queueItemId === pending.queueItemId) {
+        setPendingUndoSend(null);
+      }
     },
   });
 
@@ -1205,21 +1266,24 @@ export function App() {
     onError: (err) => showToast("error", formatCommandError(err)),
   });
 
-  // Mark message read automatically when selected if unread.
   const handleSelectMessage = useCallback(
     (messageId: string) => {
-      closeComposer();
-      setSelectedMessage(messageId);
-      const item = listItems.find((i) => i.representative.id === messageId);
-      if (item && !item.representative.is_read) {
-        toggleReadMut.mutate({ id: messageId, isRead: true });
+      if (shouldOpenSeparate(readerId, Boolean(composer), messageId)) {
+        void popOut(messageId);
+        return;
       }
+      if (readerId) return;
+      setSelectedMessage(messageId);
     },
-    [closeComposer, setSelectedMessage, listItems, toggleReadMut],
+    [readerId, composer, popOut, setSelectedMessage],
   );
 
   // Composer helpers
   const handleOpenNewCompose = useCallback(() => {
+    if (useMailStore.getState().composer) {
+      showToast("info", "Сначала завершите текущее письмо");
+      return;
+    }
     if (!activeAccount) {
       openAccountModal(null);
       return;
@@ -1237,7 +1301,7 @@ export function App() {
       inReplyTo: null,
       references: null,
     });
-  }, [activeAccount, activeSignatures, openAccountModal, openComposer]);
+  }, [activeAccount, activeSignatures, openAccountModal, openComposer, showToast]);
 
   const handleReply = useCallback(
     (detail: MessageDetail) => {
@@ -1310,11 +1374,12 @@ export function App() {
         const saved = await mailApi.saveDraft(req);
         void queryClient.invalidateQueries({ queryKey: ["folders"] });
         return saved.header.id;
-      } catch {
+      } catch (err) {
+        showToast("error", "Не удалось сохранить черновик. " + formatCommandError(err));
         return null;
       }
     },
-    [tauriReady, queryClient],
+    [tauriReady, queryClient, showToast],
   );
 
   const handleOpenAttachment = async (file: Attachment | AllAttachmentItem, windows = false) => {
@@ -1356,7 +1421,10 @@ export function App() {
 
   const handleJumpToAttachmentMessage = useCallback(
     (item: AllAttachmentItem) => {
-      closeComposer();
+      if (readerId || composer) {
+        void popOut(item.message_id);
+        return;
+      }
       setSearchQuery("");
       if (item.account_id !== activeAccountId) {
         setActiveAccount(item.account_id);
@@ -1366,7 +1434,9 @@ export function App() {
     },
     [
       activeAccountId,
-      closeComposer,
+      readerId,
+      composer,
+      popOut,
       setActiveAccount,
       setActiveFolder,
       setSearchQuery,
@@ -1430,11 +1500,13 @@ export function App() {
   // Global keyboard shortcuts (SPEC.md §5 Stage 2)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || previewFile) return;
+      if (e.isComposing || previewFile || e.defaultPrevented || document.querySelector("dialog[open]")) return;
 
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+      if (composer && !(mod && key === "n")) return;
 
+      if (readerId && mod && ["k", "n"].includes(key)) return;
       if (mod && key === "k") {
         e.preventDefault();
         if (commandPaletteOpen) {
@@ -1445,7 +1517,7 @@ export function App() {
         return;
       }
 
-      if (mod && key === "f") {
+      if (!readerId && mod && key === "f") {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -1505,7 +1577,11 @@ export function App() {
       )
         return;
 
-      if (key === "j" || e.key === "ArrowDown") {
+      if (mod || composer || e.defaultPrevented) return;
+      if (!readerId && e.key === "Enter" && selectedMessageId && !target?.closest("button, a")) {
+        e.preventDefault();
+        void popOut(selectedMessageId);
+      } else if (!readerId && (key === "j" || e.key === "ArrowDown")) {
         e.preventDefault();
         if (listItems.length === 0) return;
         const idx = listItems.findIndex(
@@ -1513,7 +1589,7 @@ export function App() {
         );
         const nextIdx = idx < 0 ? 0 : Math.min(listItems.length - 1, idx + 1);
         handleSelectMessage(listItems[nextIdx].representative.id);
-      } else if (key === "k" || e.key === "ArrowUp") {
+      } else if (!readerId && (key === "k" || e.key === "ArrowUp")) {
         e.preventDefault();
         if (listItems.length === 0) return;
         const idx = listItems.findIndex(
@@ -1537,6 +1613,8 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     previewFile,
+    readerId,
+    popOut,
     accountModalOpen,
     rulesModalOpen,
     notificationsModalOpen,
@@ -1792,6 +1870,7 @@ export function App() {
 
       {/* Three-Column Resizable Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
+        {!readerId && <>
         {/* Column 1: Accounts, Folders, Smart Folders & Tags */}
         <SidebarPane
           width={sidebarWidth}
@@ -1882,6 +1961,7 @@ export function App() {
             }
           />
           <MessageListPane
+            onPopOut={popOut}
             key={JSON.stringify([activeFolderId, debouncedQuery, quickFilter, threadMode])}
             folderName={activeView?.name ?? "Почта"}
             items={listItems}
@@ -1891,11 +1971,11 @@ export function App() {
             folders={folders}
             tags={tagsQuery.data ?? []}
             highlightTerms={highlightTerms}
-            totalCount={listQuery.data?.pages[0]?.total ?? 0}
-            hasMore={listQuery.hasNextPage}
+            totalCount={listQuery.data?.length ?? 0}
+            query={debouncedQuery}
+            error={listQuery.error ? formatCommandError(listQuery.error) : null}
+            onRetry={() => void listQuery.refetch()}
             isLoading={listQuery.isLoading}
-            canFetch={!listQuery.isFetching && !listQuery.isError}
-            isSearchActive={isSearchActive}
             onSelectMessage={handleSelectMessage}
             onChangeSelection={setSelectedMessageIds}
             onClearSelection={clearSelectedMessages}
@@ -1907,7 +1987,6 @@ export function App() {
             onTogglePin={(id, isPinned) =>
               togglePinMut.mutate({ id, isPinned })
             }
-            onLoadMore={() => void listQuery.fetchNextPage({ cancelRefetch: false })}
           />
         </section>
 
@@ -1920,8 +1999,9 @@ export function App() {
           className="w-1 shrink-0 cursor-col-resize bg-transparent transition hover:bg-blue-500/50"
         />
 
+        </>}
         {/* Column 3: Composer OR Reading Pane */}
-        {composer && activeAccount ? (
+        {composer && senderAccount ? (
           <Suspense
             fallback={
               <main className="flex flex-1 items-center justify-center bg-slate-950 text-xs text-slate-400">
@@ -1931,7 +2011,7 @@ export function App() {
           >
             <ComposerPane
               key={composerSession}
-              account={activeAccount}
+              account={senderAccount}
               draft={composer}
               templates={activeTemplates}
               signatures={activeSignatures}
@@ -1940,15 +2020,27 @@ export function App() {
               onUpdateDraft={updateComposer}
               onSaveDraft={handleSaveDraft}
               onSend={async (req) => {
-                await sendEmailMut.mutateAsync(req);
+                try {
+                  await sendEmailMut.mutateAsync(req);
+                } finally {
+                  // Release the mutation's copy of large attachment references.
+                  sendEmailMut.reset();
+                }
               }}
               onOpenTemplatesManager={openTemplatesModal}
               onOpenSignaturesManager={openSignatures}
               onClose={closeComposer}
             />
           </Suspense>
+        ) : readerId && detailQuery.isError && !selectedDetail ? (
+          <main className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-slate-300">
+            {removed ? "Письмо удалено или больше недоступно" : formatCommandError(detailQuery.error)}
+            <button type="button" className="text-blue-300" onClick={() => void detailQuery.refetch()}>Проверить ещё раз</button>
+          </main>
         ) : (
           <ReadingPane
+            key={selectedMessageId}
+            onPopOut={readerId ? undefined : popOut}
             detail={selectedDetail}
             isLoading={detailQuery.isLoading}
             folders={folders}
@@ -2102,7 +2194,7 @@ export function App() {
             insertOnSave={!!signatureDialog?.insert}
             open={templatesModalOpen}
             accounts={accounts}
-            activeAccountId={activeAccountId}
+            activeAccountId={senderId}
             activeFolderId={activeFolderId}
             templates={templatesQuery.data ?? []}
             signatures={signaturesQuery.data ?? []}
@@ -2122,7 +2214,7 @@ export function App() {
             }}
             onSaveSignature={async (req) => {
               const saved = await saveSignatureMut.mutateAsync(req);
-              if (signatureDialog?.insert && saved.account_id === activeAccountId) {
+              if (signatureDialog?.insert && saved.account_id === senderId) {
                 signatureDialog.insert(saved);
                 closeTemplates();
               }
@@ -2181,6 +2273,11 @@ export function App() {
             onImportVcf={(vcf) => importVcardsMut.mutateAsync(vcf)}
             onExportVcf={handleExportVcards}
             onComposeTo={(formattedAddress) => {
+              if (composer) {
+                updateComposer({ to: [composer.to, formattedAddress].filter(Boolean).join("; ") });
+                closeContactsModal();
+                return;
+              }
               if (!activeAccount) {
                 openAccountModal(null);
                 return;
@@ -2256,8 +2353,7 @@ export function App() {
               await deleteTaskMut.mutateAsync(id);
             }}
             onJumpToMessage={(messageId) => {
-              closeComposer();
-              setSelectedMessage(messageId);
+              handleSelectMessage(messageId);
             }}
             onSaveNote={async (req) => {
               await saveNoteMut.mutateAsync(req);
@@ -2299,7 +2395,7 @@ export function App() {
           <button
             type="button"
             disabled={cancelSendMut.isPending}
-            onClick={() => cancelSendMut.mutate(pendingUndoSend.queueItemId)}
+            onClick={() => cancelSendMut.mutate(pendingUndoSend, { onSettled: () => cancelSendMut.reset() })}
             className="rounded-md bg-blue-600 px-2.5 py-1 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
           >
             Отменить отправку

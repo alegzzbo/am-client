@@ -420,6 +420,21 @@ fn fts5_search_handles_cyrillic_phrases_special_chars_and_updates() {
             &[],
         )?;
 
+        let folders = [inbox.id.clone(), sent.id.clone()];
+        let index = super::search::message_index(tx, &SearchFilter::default(), &folders, false)?;
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[0].id, msg2.header.id);
+        assert_eq!(index[1].id, msg1.header.id);
+        let tail = super::search::message_previews(tx, std::slice::from_ref(&index[1].id), "")?;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].subject, msg1.header.subject);
+        let filter = super::search::parse_search_query("енюко is:read");
+        let matches = super::search::message_index(tx, &filter, &folders, true)?;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, msg2.header.id);
+        let previews = super::search::message_previews(tx, std::slice::from_ref(&matches[0].id), "енюко is:read")?;
+        assert_eq!(previews.len(), 1);
+        assert!(previews[0].match_snippet.is_some());
         assert_eq!(search_messages(tx, &super::search::parse_search_query("ю"))?.len(), 2);
         for part in ["Венюк", "енюко", "НЮК", "ково", "юК", "встре юко", "юко \"на пятницу\"", "subject:ЕПИС"] {
             let hits = search_messages(tx, &super::search::parse_search_query(part))?;

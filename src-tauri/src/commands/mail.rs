@@ -1,4 +1,4 @@
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::commands::AppState;
 use crate::commands::dto::{
@@ -7,6 +7,7 @@ use crate::commands::dto::{
 };
 use crate::commands::events::TauriEventSink;
 use crate::core::db::models::{Folder, MessageDetail, MessageHeader, SearchHit, SyncQueueItem};
+use crate::core::db::search::{self, MessageIndexEntry, MessagePreview};
 use crate::core::service::{
     AttachmentPayload, DeleteMessageResult, ListMessagesRequest, MessagePage, SaveDraftRequest,
     SearchMessagesRequest, SendEmailRequest,
@@ -49,6 +50,36 @@ pub async fn search_messages(
 }
 
 #[tauri::command]
+pub async fn message_index(
+    state: State<'_, AppState>,
+    request: SearchMessagesRequest,
+    folders: Vec<String>,
+) -> Result<Vec<MessageIndexEntry>, CommandError> {
+    let searching = !request.query.trim().is_empty();
+    let filter = crate::core::service::MailService::search_filter(request);
+    state
+        .service
+        .db()
+        .with_conn_async(move |conn| search::message_index(conn, &filter, &folders, searching))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn message_previews(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    query: String,
+) -> Result<Vec<MessagePreview>, CommandError> {
+    state
+        .service
+        .db()
+        .with_conn_async(move |conn| search::message_previews(conn, &ids, &query))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn get_message_detail(
     state: State<'_, AppState>,
     message_id: String,
@@ -58,6 +89,88 @@ pub async fn get_message_detail(
         .get_message_detail(&message_id)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_message_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<(), CommandError> {
+    let label = reader_label(&message_id)?;
+    let focus = |window: tauri::WebviewWindow| {
+        window.show().map_err(window_error)?;
+        window.unminimize().map_err(window_error)?;
+        window.set_focus().map_err(window_error)
+    };
+    if let Some(window) = app.get_webview_window(&label) {
+        return focus(window);
+    }
+
+    let header = state
+        .service
+        .db()
+        .with_conn_async(move |conn| {
+            crate::core::db::messages::get_message_header(conn, &message_id)
+        })
+        .await?;
+    let subject: String = header
+        .subject
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let title = if subject.trim().is_empty() {
+        "Письмо"
+    } else {
+        subject.trim()
+    };
+    let result = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .title(format!("{title} — AM Client"))
+        .inner_size(1024.0, 780.0)
+        .min_inner_size(570.0, 420.0)
+        .disable_drag_drop_handler()
+        .focused(true)
+        .build();
+    // Two requests can race while the first WebView2 instance starts.
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) => match app.get_webview_window(&label) {
+            Some(window) => focus(window),
+            None => Err(window_error(err)),
+        },
+    }
+}
+
+fn reader_label(id: &str) -> Result<String, CommandError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err(CommandError {
+            code: "invalid_input".into(),
+            message: "Некорректный идентификатор письма".into(),
+        });
+    }
+    Ok(format!("message-{id}"))
+}
+
+fn window_error(err: tauri::Error) -> CommandError {
+    CommandError {
+        code: "window".into(),
+        message: format!("Не удалось открыть окно письма. {err}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reader_labels_only_contain_local_ids() {
+    assert_eq!(reader_label("a_1-2").unwrap(), "message-a_1-2");
+    for bad in ["", "../index.html", "*", "x?y", "x@domain.org"] {
+        assert!(reader_label(bad).is_err());
+    }
 }
 
 #[tauri::command]

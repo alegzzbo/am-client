@@ -29,6 +29,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: node --test .github/scripts/release-notes.test.mjs
       - run: npm run build
       - run: rustup default stable
       - run: rustup component add clippy
@@ -59,6 +60,8 @@ jobs:
           if ((Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -ne $version) { throw 'Tauri version mismatch' }
           if ((Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable).version -ne $version) { throw 'npm lock version mismatch' }
           if ((Get-Content src-tauri/Cargo.toml) -notcontains ('version = "' + $version + '"')) { throw 'Cargo version mismatch' }
+          node .github/scripts/release-notes.mjs $env:GITHUB_REF_NAME > "$env:RUNNER_TEMP/notes.md"
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid release changelog' }
       - run: rustup default stable
       - run: npm ci
       - name: Build Windows x64 installer and sign for Tauri Updater
@@ -88,6 +91,7 @@ jobs:
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name"
           @{
             version = $version
+            notes = (Get-Content "$env:RUNNER_TEMP/notes.md" -Raw -Encoding utf8).Trim()
             pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
             platforms = @{ 'windows-x86_64' = @{ signature = $signature; url = $url } }
           } | ConvertTo-Json -Depth 5 | Set-Content release/latest.json -Encoding utf8NoBOM
@@ -117,4 +121,5 @@ jobs:
         working-directory: release
         run: |
           sha256sum --check SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --title "AM Client ${GITHUB_REF_NAME}" --generate-notes
+          jq -er '.notes | select(length > 0)' latest.json > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --title "AM Client ${GITHUB_REF_NAME}" --notes-file "$RUNNER_TEMP/notes.md"

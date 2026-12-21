@@ -276,13 +276,42 @@ fn push_like_filter(
     }
 }
 
-/// Searches messages using FTS5 full-text matching combined with parameterized metadata filters.
-pub fn search_messages(conn: &Connection, filter: &SearchFilter) -> CoreResult<Vec<SearchHit>> {
-    let limit = i64::try_from(if filter.limit == 0 { 100 } else { filter.limit })
-        .map_err(|_| CoreError::InvalidInput("limit out of range".into()))?;
-    let offset = i64::try_from(filter.offset)
-        .map_err(|_| CoreError::InvalidInput("offset out of range".into()))?;
+struct MessageQuery {
+    params: Vec<Value>,
+    clauses: Vec<String>,
+    index: Option<&'static str>,
+}
 
+impl MessageQuery {
+    fn restrict_ids(&mut self, column: &str, ids: &[String]) {
+        let mut placeholders = Vec::with_capacity(ids.len());
+        for id in ids {
+            self.params.push(Value::Text(id.clone()));
+            placeholders.push(format!("?{}", self.params.len()));
+        }
+        self.clauses.push(format!("{column} IN ({})", placeholders.join(", ")));
+    }
+
+    fn source(&self) -> String {
+        let mut source = match self.index {
+            Some(index) => format!("{index} JOIN messages m ON m.rowid = {index}.rowid"),
+            None => "messages m".to_owned(),
+        };
+        if !self.clauses.is_empty() {
+            source.push_str(" WHERE ");
+            source.push_str(&self.clauses.join(" AND "));
+        }
+        source
+    }
+
+    fn snippet(&self) -> String {
+        self.index.map_or_else(|| "NULL".into(), |index| {
+            format!("snippet({index}, -1, '<mark>', '</mark>', '...', 48)")
+        })
+    }
+}
+
+fn message_query(conn: &Connection, filter: &SearchFilter) -> CoreResult<MessageQuery> {
     let mut params: Vec<Value> = Vec::new();
     let mut clauses: Vec<String> = Vec::new();
     let mut words = Vec::new();
@@ -361,9 +390,10 @@ pub fn search_messages(conn: &Connection, filter: &SearchFilter) -> CoreResult<V
                 }
             }
             if placeholders.is_empty() {
-                return Ok(Vec::new());
+                clauses.push("1 = 0".into());
+            } else {
+                clauses.push(format!("m.folder_id IN ({})", placeholders.join(", ")));
             }
-            clauses.push(format!("m.folder_id IN ({})", placeholders.join(", ")));
         }
     }
 
@@ -491,40 +521,31 @@ pub fn search_messages(conn: &Connection, filter: &SearchFilter) -> CoreResult<V
         params.push(Value::Integer(before_ts));
     }
 
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
+    Ok(MessageQuery { params, clauses, index })
+}
 
+/// Searches messages using FTS5 full-text matching combined with parameterized metadata filters.
+pub fn search_messages(conn: &Connection, filter: &SearchFilter) -> CoreResult<Vec<SearchHit>> {
+    let limit = i64::try_from(if filter.limit == 0 { 100 } else { filter.limit })
+        .map_err(|_| CoreError::InvalidInput("limit out of range".into()))?;
+    let offset = i64::try_from(filter.offset)
+        .map_err(|_| CoreError::InvalidInput("offset out of range".into()))?;
+    let query = message_query(conn, filter)?;
+    let source = query.source();
+    let snippet = query.snippet();
+    let rank = query.index.map_or_else(|| "0.0".into(), |i| format!("bm25({i})"));
+    let mut params = query.params;
     let limit_idx = params.len() + 1;
     params.push(Value::Integer(limit));
     let offset_idx = params.len() + 1;
     params.push(Value::Integer(offset));
 
     let msg_cols = qualified_message_columns("m");
-    let sql = if let Some(index) = index {
-        format!(
-            "SELECT {msg_cols},
-                    snippet({index}, -1, '<mark>', '</mark>', '...', 48) AS match_snippet,
-                    bm25({index}) AS rank
-             FROM {index}
-             JOIN messages m ON m.rowid = {index}.rowid
-             {where_sql}
-             ORDER BY rank ASC, m.date_ts DESC, m.id DESC
-             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-        )
-    } else {
-        format!(
-            "SELECT {msg_cols},
-                    NULL AS match_snippet,
-                    0.0 AS rank
-             FROM messages m
-             {where_sql}
-             ORDER BY m.date_ts DESC, m.id DESC
-             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-        )
-    };
+    let sql = format!(
+        "SELECT {msg_cols}, {snippet} AS match_snippet, {rank} AS rank
+         FROM {source} ORDER BY rank ASC, m.date_ts DESC, m.id DESC
+         LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -543,4 +564,108 @@ pub fn search_messages(conn: &Connection, filter: &SearchFilter) -> CoreResult<V
         hits.push(row?);
     }
     Ok(hits)
+}
+
+/// Only ordering, thread membership and state cross IPC for offscreen messages.
+#[derive(serde::Serialize)]
+pub struct MessageIndexEntry {
+    pub id: String,
+    pub folder_id: String,
+    pub thread_id: Option<String>,
+    pub date_ts: i64,
+    pub is_read: bool,
+    pub is_flagged: bool,
+    pub is_pinned: bool,
+    pub has_attachments: bool,
+}
+
+pub fn message_index(
+    conn: &Connection,
+    filter: &SearchFilter,
+    folders: &[String],
+    searching: bool,
+) -> CoreResult<Vec<MessageIndexEntry>> {
+    let mut query = message_query(conn, filter)?;
+    if !folders.is_empty() {
+        query.restrict_ids("m.folder_id", folders);
+    } else if !searching {
+        return Ok(Vec::new());
+    }
+    let order = if searching {
+        query.index.map_or_else(String::new, |index| format!("bm25({index}) ASC, "))
+    } else {
+        query.params.push(Value::Integer(super::now_unix_secs()));
+        query.clauses.push(format!(
+            "(m.snoozed_until_ts IS NULL OR m.snoozed_until_ts <= ?{})",
+            query.params.len()
+        ));
+        "m.is_pinned DESC, ".to_owned()
+    };
+    let sql = format!(
+        "SELECT m.id, m.folder_id, m.thread_id, m.date_ts, m.is_read, m.is_flagged,
+                m.is_pinned, m.has_attachments FROM {}
+         ORDER BY {order}m.date_ts DESC, m.id DESC",
+        query.source()
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(query.params.iter()), |row| {
+        Ok(MessageIndexEntry {
+            id: row.get(0)?,
+            folder_id: row.get(1)?,
+            thread_id: row.get(2)?,
+            date_ts: row.get(3)?,
+            is_read: row.get(4)?,
+            is_flagged: row.get(5)?,
+            is_pinned: row.get(6)?,
+            has_attachments: row.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[derive(serde::Serialize)]
+pub struct MessagePreview {
+    pub id: String,
+    pub subject: String,
+    pub from_addr: String,
+    pub snippet: String,
+    pub match_snippet: Option<String>,
+    pub snoozed_until_ts: Option<i64>,
+}
+
+/// Address visible rows by stable IDs. Incoming mail cannot shift a pending page.
+pub fn message_previews(
+    conn: &Connection,
+    ids: &[String],
+    search: &str,
+) -> CoreResult<Vec<MessagePreview>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ids.len() > 200 {
+        return Err(CoreError::InvalidInput("Too many message previews".into()));
+    }
+    // The index already applied metadata filters. Only FTS terms affect snippets.
+    let filter = SearchFilter {
+        query: parse_search_query(search).query,
+        ..Default::default()
+    };
+    let mut query = message_query(conn, &filter)?;
+    query.restrict_ids("m.id", ids);
+    let sql = format!(
+        "SELECT m.id, m.subject, m.from_addr, m.snippet, {}, m.snoozed_until_ts FROM {}",
+        query.snippet(), query.source()
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(query.params.iter()), |row| {
+        Ok(MessagePreview {
+            id: row.get(0)?,
+            subject: row.get(1)?,
+            from_addr: row.get(2)?,
+            snippet: row.get(3)?,
+            match_snippet: row.get(4)?,
+            snoozed_until_ts: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }

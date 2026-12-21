@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { useQueries } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckSquare,
@@ -19,16 +20,18 @@ import {
   computeRangeSelection,
   extractSenderDisplay,
   formatMessageDate,
+  MESSAGE_ROW_HEIGHT as ROW_HEIGHT,
+  previewBlocks,
   toggleSelectionId,
   type ThreadListItem,
 } from "../lib/searchUtils";
 import type { BulkActionKind, Folder, TagSummary } from "../types/mail";
 import { HighlightText } from "./HighlightText";
 import { draggedIds, messageDragType } from "../lib/messageDrag";
+import { mailApi } from "../lib/tauriApi";
 
 interface MessageListPaneProps {
   folderName: string;
-  canFetch: boolean;
   items: ThreadListItem[];
   selectedMessageId: string | null;
   selectedMessageIds: string[];
@@ -37,24 +40,22 @@ interface MessageListPaneProps {
   tags: TagSummary[];
   highlightTerms: string[];
   totalCount: number;
-  hasMore: boolean;
+  query: string;
+  error: string | null;
+  onRetry: () => void;
   isLoading: boolean;
-  isSearchActive: boolean;
   onSelectMessage: (messageId: string) => void;
+  onPopOut: (messageId: string) => void;
   onChangeSelection: (ids: string[], anchorId?: string | null) => void;
   onClearSelection: () => void;
   onBulkAction: (ids: string[], action: BulkActionKind) => void;
   onToggleRead: (messageId: string, nextRead: boolean) => void;
   onToggleFlag: (messageId: string, nextFlagged: boolean) => void;
   onTogglePin: (messageId: string, nextPinned: boolean) => void;
-  onLoadMore: () => void;
 }
-
-const ESTIMATED_ROW_HEIGHT = 86;
 
 export function MessageListPane({
   folderName,
-  canFetch,
   items,
   selectedMessageId,
   selectedMessageIds,
@@ -63,46 +64,57 @@ export function MessageListPane({
   tags,
   highlightTerms,
   totalCount,
-  hasMore,
+  query,
+  error,
+  onRetry,
   isLoading,
-  isSearchActive,
   onSelectMessage,
+  onPopOut,
   onChangeSelection,
   onClearSelection,
   onBulkAction,
   onToggleRead,
   onToggleFlag,
   onTogglePin,
-  onLoadMore,
 }: MessageListPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isSearchActive = Boolean(query);
+  const orderedIds = useMemo(() => items.map(item => item.representative.id), [items]);
+  const checked = useMemo(() => new Set(selectedMessageIds), [selectedMessageIds]);
 
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => ESTIMATED_ROW_HEIGHT,
+    estimateSize: () => ROW_HEIGHT,
     overscan: 10,
   });
 
   const rows = virtualizer.getVirtualItems();
-  const last = rows[rows.length - 1]?.index ?? -1;
-  useEffect(() => {
-    if (canFetch && hasMore && last >= items.length - 5) onLoadMore();
-  }, [canFetch, hasMore, last, items.length, onLoadMore]);
+  const blocks = previewBlocks(orderedIds, rows[0]?.index ?? -1, rows[rows.length - 1]?.index ?? -1);
+  const pages = useQueries({
+    queries: blocks.map(ids => ({
+      queryKey: ["messagePreviews", query, ids],
+      queryFn: () => mailApi.messagePreviews(ids, query),
+      staleTime: 30_000,
+      gcTime: 60_000,
+      refetchOnWindowFocus: false,
+      retry: 1,
+    })),
+  });
+  const previews = new Map(pages.flatMap(page => (page.data ?? []).map(row => [row.id, row] as const)));
+  const failed = pages.find(page => page.isError);
 
-  // Appending a page must not jump back to the previously opened message.
+  // Background changes must not scroll back to the last selection.
   const scrolledTo = useRef<string | null>(null);
   useEffect(() => {
     if (!selectedMessageId) { scrolledTo.current = null; return; }
     if (scrolledTo.current === selectedMessageId) return;
-    const index = items.findIndex(
-      (item) => item.representative.id === selectedMessageId,
-    );
+    const index = orderedIds.indexOf(selectedMessageId);
     if (index >= 0) {
       scrolledTo.current = selectedMessageId;
       virtualizer.scrollToIndex(index, { align: "auto" });
     }
-  }, [selectedMessageId, items, virtualizer]);
+  }, [selectedMessageId, orderedIds, virtualizer]);
 
   if (isLoading && items.length === 0) {
     return (
@@ -113,6 +125,12 @@ export function MessageListPane({
   }
 
   if (items.length === 0) {
+    if (error) return (
+      <div role="alert" className="p-4 text-xs text-slate-300">
+        {error}
+        <button className="mt-2 block text-blue-300" onClick={onRetry}>Повторить загрузку</button>
+      </div>
+    );
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-1 p-6 text-center text-xs text-slate-500">
         <span>
@@ -124,9 +142,8 @@ export function MessageListPane({
     );
   }
 
-  const orderedIds = items.map((i) => i.representative.id);
   const allSelected =
-    orderedIds.length > 0 && selectedMessageIds.length === orderedIds.length;
+    checked.size === orderedIds.length && orderedIds.every(id => checked.has(id));
 
   const handleRowClick = (e: React.MouseEvent, msgId: string) => {
     if (e.shiftKey) {
@@ -297,14 +314,21 @@ export function MessageListPane({
             {isSearchActive ? "Поиск в загруженных письмах" : folderName}
           </span>
           <span className="ml-auto shrink-0 rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 tabular-nums">
-            {isSearchActive ? `${items.length}${hasMore ? "+" : ""}` : `Писем · ${totalCount.toLocaleString("ru-RU")}`}
+            Писем · {totalCount.toLocaleString("ru-RU")}
           </span>
         </div>
       )}
 
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto"
+        className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]"
+        tabIndex={0}
+        onKeyDown={event => {
+          if (event.key !== "Home" && event.key !== "End") return;
+          event.preventDefault();
+          const end = event.key === "End";
+          virtualizer.scrollToIndex(end ? items.length - 1 : 0, { align: end ? "end" : "start" });
+        }}
         role="listbox"
         aria-multiselectable="true"
         aria-label="Список писем"
@@ -318,20 +342,35 @@ export function MessageListPane({
         >
           {rows.map((virtualRow) => {
             const entry = items[virtualRow.index];
-            const msg = entry.representative;
+            const header = entry.representative;
+            const detail = previews.get(header.id);
+            if (!detail) return (
+              <div key={header.id} style={{ top: virtualRow.start, height: ROW_HEIGHT }}
+                className="absolute flex w-full flex-col justify-center gap-2 border-b border-slate-800 px-3 text-xs">
+                {failed ? (
+                  <button className="text-blue-300" onClick={() => void failed.refetch()}>Повторить загрузку писем</button>
+                ) : (
+                  <>
+                    <div className="h-2 w-2/5 rounded bg-slate-800" />
+                    <div className="h-2 w-4/5 rounded bg-slate-900" />
+                  </>
+                )}
+              </div>
+            );
+            const msg = { ...header, ...detail };
             const isSelected = msg.id === selectedMessageId;
-            const isChecked = selectedMessageIds.includes(msg.id);
+            const isChecked = checked.has(msg.id);
             const sender = extractSenderDisplay(msg.from_addr);
-            const preview = entry.matchSnippet
-              ? entry.matchSnippet.replace(/<\/?mark>/g, "")
+            const preview = msg.match_snippet
+              ? msg.match_snippet.replace(/<\/?mark>/g, "")
               : msg.snippet;
 
             return (
               <div
                 key={msg.id}
                 data-index={virtualRow.index}
-                ref={virtualizer.measureElement}
                 style={{
+                  height: ROW_HEIGHT,
                   position: "absolute",
                   top: 0,
                   left: 0,
@@ -341,6 +380,8 @@ export function MessageListPane({
               >
                 <div
                   role="option"
+                  aria-posinset={virtualRow.index + 1}
+                  aria-setsize={items.length}
                   draggable
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = "move";
@@ -348,14 +389,20 @@ export function MessageListPane({
                   }}
                   tabIndex={0}
                   aria-selected={isSelected || isChecked}
-                  onClick={(e) => handleRowClick(e, msg.id)}
+                  onClick={(e) => { if (e.detail <= 1) handleRowClick(e, msg.id); }}
+                  onDoubleClick={(e) => {
+                    if (e.ctrlKey || e.metaKey || e.shiftKey || (e.target as Element).closest("input,button")) return;
+                    onPopOut(msg.id);
+                  }}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      onSelectMessage(msg.id);
+                      if (e.key === "Enter") onPopOut(msg.id);
+                      else onSelectMessage(msg.id);
                     }
                   }}
-                  className={`group flex cursor-pointer flex-col gap-1 border-b border-slate-800/70 px-3 py-2.5 transition focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-500 ${
+                  className={`group flex h-full cursor-pointer flex-col justify-center gap-1 overflow-hidden border-b border-slate-800/70 px-3 transition focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-500 ${
                     isChecked
                       ? "bg-blue-600/25"
                       : isSelected

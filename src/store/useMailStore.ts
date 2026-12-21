@@ -34,6 +34,7 @@ interface MailUiState {
   listWidth: number;
 
   composer: ComposerDraft | null;
+  cancelledDrafts: ComposerDraft[];
   composerSession: number;
   accountModalOpen: boolean;
   editingAccount: Account | null;
@@ -67,6 +68,7 @@ interface MailUiState {
   setListWidth: (width: number) => void;
 
   openComposer: (draft: ComposerDraft) => void;
+  restoreCancelledDraft: (draft: ComposerDraft) => void;
   updateComposer: (patch: Partial<ComposerDraft>) => void;
   closeComposer: () => void;
 
@@ -115,6 +117,7 @@ export const useMailStore = create<MailUiState>((set) => ({
   listWidth: 370,
 
   composer: null,
+  cancelledDrafts: [],
   composerSession: 0,
   accountModalOpen: false,
   editingAccount: null,
@@ -186,7 +189,16 @@ export const useMailStore = create<MailUiState>((set) => ({
       composer: state.composer ? { ...state.composer, ...patch } : null,
     })),
 
-  closeComposer: () => set({ composer: null }),
+  restoreCancelledDraft: (draft) => set((state) => state.composer
+    ? { cancelledDrafts: [...state.cancelledDrafts, draft] }
+    : { composer: draft, composerSession: state.composerSession + 1 }),
+
+  closeComposer: () => set((state) => {
+    const [next, ...rest] = state.cancelledDrafts;
+    return next
+      ? { composer: next, cancelledDrafts: rest, composerSession: state.composerSession + 1 }
+      : { composer: null };
+  }),
 
   openAccountModal: (account = null) =>
     set({ accountModalOpen: true, editingAccount: account ?? null }),

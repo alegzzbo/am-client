@@ -1,4 +1,4 @@
-import type { MessageHeader, QuickFilter } from "../types/mail.ts";
+import type { MessageIndexEntry, QuickFilter } from "../types/mail.ts";
 
 export interface ParsedAddress {
   name?: string | null;
@@ -6,13 +6,12 @@ export interface ParsedAddress {
 }
 
 export interface ThreadListItem {
-  representative: MessageHeader;
+  representative: MessageIndexEntry;
   threadCount: number;
   hasUnreadInThread: boolean;
   hasFlaggedInThread: boolean;
   hasPinnedInThread: boolean;
   hasAttachmentsInThread: boolean;
-  matchSnippet?: string | null;
 }
 
 export interface SearchOperatorSuggestion {
@@ -150,55 +149,39 @@ export function uniqueRecipients(to: string, cc: string, bcc = "") {
  * at the top and sorting by latest activity timestamp descending.
  */
 export function buildThreadList(
-  messages: MessageHeader[],
+  messages: MessageIndexEntry[],
   threadMode: boolean,
-  snippetsById?: Map<string, string | null>,
 ): ThreadListItem[] {
-  if (!threadMode) {
-    return messages.map((msg) => ({
-      representative: msg,
-      threadCount: 1,
-      hasUnreadInThread: !msg.is_read,
-      hasFlaggedInThread: msg.is_flagged,
-      hasPinnedInThread: msg.is_pinned,
-      hasAttachmentsInThread: msg.has_attachments,
-      matchSnippet: snippetsById?.get(msg.id) ?? null,
-    }));
-  }
+  const single = (msg: MessageIndexEntry): ThreadListItem => ({
+    representative: msg,
+    threadCount: 1,
+    hasUnreadInThread: !msg.is_read,
+    hasFlaggedInThread: msg.is_flagged,
+    hasPinnedInThread: msg.is_pinned,
+    hasAttachmentsInThread: msg.has_attachments,
+  });
+  if (!threadMode) return messages.map(single);
 
-  const groups = new Map<string, MessageHeader[]>();
-  const order: string[] = [];
-
+  const groups = new Map<string, ThreadListItem>();
   for (const msg of messages) {
-    const key = msg.thread_id && msg.thread_id.trim() ? msg.thread_id : msg.id;
-    const existing = groups.get(key);
-    if (existing) {
-      existing.push(msg);
-    } else {
-      groups.set(key, [msg]);
-      order.push(key);
+    const key = msg.thread_id?.trim() ? msg.thread_id : msg.id;
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, single(msg));
+      continue;
+    }
+    group.threadCount++;
+    group.hasUnreadInThread ||= !msg.is_read;
+    group.hasFlaggedInThread ||= msg.is_flagged;
+    group.hasPinnedInThread ||= msg.is_pinned;
+    group.hasAttachmentsInThread ||= msg.has_attachments;
+    const current = group.representative;
+    if (msg.is_pinned !== current.is_pinned ? msg.is_pinned : msg.date_ts > current.date_ts) {
+      group.representative = msg;
     }
   }
 
-  const items: ThreadListItem[] = order.map((key) => {
-    const group = groups.get(key) ?? [];
-    // Choose the newest message (or pinned newest) as the thread representative.
-    const sorted = [...group].sort((a, b) => {
-      if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
-      return b.date_ts - a.date_ts;
-    });
-    const representative = sorted[0];
-    return {
-      representative,
-      threadCount: group.length,
-      hasUnreadInThread: group.some((m) => !m.is_read),
-      hasFlaggedInThread: group.some((m) => m.is_flagged),
-      hasPinnedInThread: group.some((m) => m.is_pinned),
-      hasAttachmentsInThread: group.some((m) => m.has_attachments),
-      matchSnippet: snippetsById?.get(representative.id) ?? null,
-    };
-  });
-
+  const items = Array.from(groups.values());
   items.sort((a, b) => {
     if (a.hasPinnedInThread !== b.hasPinnedInThread) {
       return a.hasPinnedInThread ? -1 : 1;
@@ -207,6 +190,19 @@ export function buildThreadList(
   });
 
   return items;
+}
+
+export const MESSAGE_ROW_HEIGHT = 86;
+
+// Each block is independently addressable, including the final partial block.
+export function previewBlocks(ids: string[], first: number, last: number): string[][] {
+  const size = 80;
+  const blocks: string[][] = [];
+  if (first < 0 || last < first) return blocks;
+  for (let start = first - first % size; start <= last && start < ids.length; start += size) {
+    blocks.push(ids.slice(start, start + size));
+  }
+  return blocks;
 }
 
 /**

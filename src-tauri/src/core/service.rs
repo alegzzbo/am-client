@@ -996,7 +996,7 @@ impl MailService {
             .await
     }
 
-    pub async fn search_messages(&self, req: SearchMessagesRequest) -> CoreResult<Vec<SearchHit>> {
+    pub(crate) fn search_filter(req: SearchMessagesRequest) -> crate::core::db::models::SearchFilter {
         let mut filter = parse_search_query(&req.query);
         if req.account_id.is_some() {
             filter.account_id = req.account_id;
@@ -1018,7 +1018,11 @@ impl MailService {
         }
         filter.limit = if req.limit == 0 { 100 } else { req.limit };
         filter.offset = req.offset;
+        filter
+    }
 
+    pub async fn search_messages(&self, req: SearchMessagesRequest) -> CoreResult<Vec<SearchHit>> {
+        let filter = Self::search_filter(req);
         self.db
             .with_conn_async(move |conn| db_search_messages(conn, &filter))
             .await

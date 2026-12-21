@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "reader",
+  "description": "Mail reader windows can close themselves after the draft guard",
+  "windows": ["message-*"],
+  "permissions": ["core:default", "core:window:allow-destroy"]
+}
