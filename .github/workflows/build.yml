@@ -3,6 +3,9 @@ name: Windows
 on:
   push:
     tags: ['v*.*.*']
+    branches: [main]
+    # Validate workflow changes before tagging. GitHub ignores paths for tag pushes.
+    paths: ['.github/workflows/build.yml']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -35,10 +38,35 @@ jobs:
       - run: rustup component add clippy
       - run: cargo check --locked
         working-directory: src-tauri
-      - run: cargo clippy --locked -- -D warnings
+      - name: Clippy
+        id: clippy
         working-directory: src-tauri
-      - run: cargo test --locked
+        shell: pwsh
+        run: |
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo clippy --locked --message-format=short -- -D warnings 2>&1 | Tee-Object -Variable report
+          $code = $LASTEXITCODE
+          foreach ($line in $report) {
+            if ("$line" -match '^(src[^:]+):(\d+):\d+: (error.*)$') {
+              $path = $Matches[1].Replace('\', '/')
+              Write-Output "::error file=src-tauri/$path,line=$($Matches[2])::$($Matches[3])"
+            }
+          }
+          exit $code
+      - name: Rust tests
+        if: ${{ !cancelled() && (steps.clippy.outcome == 'success' || steps.clippy.outcome == 'failure') }}
         working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo test --locked 2>&1 | Tee-Object -Variable report
+          $code = $LASTEXITCODE
+          foreach ($line in $report) {
+            if ("$line" -match '^test ([\w:]+) \.\.\. FAILED$') {
+              Write-Output "::error::Failed Rust test $($Matches[1])"
+            }
+          }
+          exit $code
 
   package:
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
