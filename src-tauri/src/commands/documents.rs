@@ -126,11 +126,66 @@ fn launch(name: &str, bytes: &[u8]) -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+#[cfg(windows)]
+fn copy_file(owner: isize, name: &str, bytes: &[u8]) -> std::io::Result<tempfile::TempDir> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    let (dir, mut path) = prepare_document(name, bytes)?;
+    // Keep the zone marker on the renamed file. Never accept a path or a stream name.
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or("").trim_matches([' ', '.']);
+    if !leaf.is_empty() && leaf.len() <= 180 && !leaf.contains([':', '*', '?', '"', '<', '>', '|'])
+        && !leaf.chars().any(char::is_control) {
+        let target = dir.path().join(leaf);
+        if std::fs::rename(&path, &target).is_ok() {
+            path = target;
+        }
+    }
+    // DROPFILES header (20 bytes, fWide = TRUE), then a double-NUL UTF-16 file list.
+    let mut data = vec![0_u8; 20];
+    data[0] = 20;
+    data[16] = 1;
+    data.extend(path.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
+    // SAFETY: allocation size equals data length, clipboard takes ownership only on success.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if mem.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dst = GlobalLock(mem);
+        if dst.is_null() {
+            let err = std::io::Error::last_os_error();
+            GlobalFree(mem);
+            return Err(err);
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
+        GlobalUnlock(mem);
+        if OpenClipboard(owner as _) == 0 {
+            GlobalFree(mem);
+            return Err(std::io::Error::other("Буфер обмена занят. Повторите копирование."));
+        }
+        let copied = EmptyClipboard() != 0 && !SetClipboardData(15, mem).is_null();
+        CloseClipboard();
+        if !copied {
+            GlobalFree(mem);
+            return Err(std::io::Error::other("Windows не удалось скопировать файл"));
+        }
+    }
+    Ok(dir)
+}
+
 #[tauri::command]
 pub async fn open_attachment(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     attachment_id: String,
     nested_index: Option<usize>,
+    copy: Option<bool>,
 ) -> Result<(), CommandError> {
     #[cfg(windows)]
     {
@@ -149,7 +204,14 @@ pub async fn open_attachment(
         } else {
             (payload.metadata.filename, bytes)
         };
-        let dir = tokio::task::spawn_blocking(move || launch(&filename, &bytes))
+        let owner = window.hwnd().map_err(|e| CoreError::Sync(e.to_string()))?.0 as isize;
+        let dir = tokio::task::spawn_blocking(move || {
+            if copy == Some(true) {
+                copy_file(owner, &filename, &bytes)
+            } else {
+                launch(&filename, &bytes)
+            }
+        })
             .await
             .map_err(CoreError::from)?
             .map_err(CoreError::from)?;
@@ -162,7 +224,7 @@ pub async fn open_attachment(
     }
     #[cfg(not(windows))]
     {
-        let _ = (state, attachment_id, nested_index);
+        let _ = (window, state, attachment_id, nested_index, copy);
         Err(CoreError::InvalidInput("Сохраните вложение для открытия".into()).into())
     }
 }

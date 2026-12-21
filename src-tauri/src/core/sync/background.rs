@@ -198,9 +198,44 @@ pub fn spawn_background_workers_on(
     let root_shutdown_rx = shutdown_rx.clone();
     let mut outbox = service.outbox_changed.subscribe();
 
+    if config.auto_backup_interval_secs > 0 {
+        let backup_service = Arc::clone(&service);
+        let mut stop = shutdown_rx.clone();
+        handle.spawn(async move {
+            let dir = backup_service.attachments_dir().parent()
+                .unwrap_or(backup_service.attachments_dir()).join("backups");
+            let mut last = tokio::task::spawn_blocking(move || {
+                std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
+                    let name = entry.file_name();
+                    let ts = name.to_str()?.strip_prefix("am-client-backup-")?
+                        .strip_suffix(".db")?.parse::<i64>().ok()?;
+                    (ts <= now_unix_secs() && entry.metadata().ok()?.len() != 0).then_some(ts)
+                }).max()
+            }).await.ok().flatten();
+            let mut wait = 60;
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = sleep(Duration::from_secs(wait)) => {}
+                }
+                match run_scheduled_backup_if_due(
+                    &backup_service, now_unix_secs(), last, config.auto_backup_interval_secs,
+                    config.auto_backup_keep_count,
+                ).await {
+                    Ok(Some(report)) => {
+                        last = Some(report.created_at);
+                        info!(bytes = report.size_bytes, "automatic SQLite backup completed");
+                    }
+                    Ok(None) => {}
+                    Err(err) => warn!(error = %err, "automatic SQLite backup failed"),
+                }
+                wait = config.auto_backup_interval_secs.clamp(1, 300);
+            }
+        });
+    }
+
     handle.spawn(async move {
         let mut watched_accounts: HashSet<String> = HashSet::new();
-        let mut last_backup_ts: Option<i64> = None;
         let interval = Duration::from_secs(config.maintenance_interval_secs.max(1));
 
         loop {
@@ -242,27 +277,6 @@ pub fn spawn_background_workers_on(
                 }
                 Err(err) => {
                     warn!(error = %err, "background maintenance tick failed");
-                }
-            }
-
-            // 3. Periodic rotating hot SQLite backup (SPEC.md §12).
-            let now_ts = now_unix_secs();
-            match run_scheduled_backup_if_due(
-                &service,
-                now_ts,
-                last_backup_ts,
-                config.auto_backup_interval_secs,
-                config.auto_backup_keep_count,
-            )
-            .await
-            {
-                Ok(Some(report)) => {
-                    last_backup_ts = Some(report.created_at);
-                    info!(path = %report.path, bytes = report.size_bytes, "automatic SQLite backup completed");
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(error = %err, "automatic SQLite backup failed");
                 }
             }
 

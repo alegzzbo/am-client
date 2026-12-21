@@ -12,5 +12,6 @@ pub mod providers;
 pub mod rules;
 pub mod secrets;
 pub mod service;
+pub mod settings;
 pub mod smtp;
 pub mod sync;

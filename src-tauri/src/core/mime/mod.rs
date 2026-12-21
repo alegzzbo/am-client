@@ -3,6 +3,7 @@ mod tests;
 
 use std::collections::HashSet;
 
+use mail_parser::decoders::charsets::Charset;
 use mail_parser::{AddressList, MessageParser, MessagePart, MessageRef, PartKind, html_to_text};
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +139,18 @@ impl ParsedEmail {
 
 /// Parses raw RFC 5322 / `.eml` bytes into an owned [`ParsedEmail`].
 pub fn parse_eml(raw: &[u8]) -> CoreResult<ParsedEmail> {
+    parse_eml_with_charset(raw, None)
+}
+
+pub fn parse_eml_with_charset(raw: &[u8], override_label: Option<&str>) -> CoreResult<ParsedEmail> {
+    let charset = match override_label {
+        None | Some("auto") => None,
+        Some("windows-1251") => Some(Charset::Windows1251),
+        Some("koi8-r") => Some(Charset::Koi8R),
+        Some("iso-8859-5") => Some(Charset::Iso8859_5),
+        Some("utf-8") => Some(Charset::Utf8),
+        _ => return Err(CoreError::InvalidInput("Неизвестная кодировка".into())),
+    };
     if raw.is_empty() {
         return Err(CoreError::MimeParse("empty email payload".into()));
     }
@@ -182,8 +195,8 @@ pub fn parse_eml(raw: &[u8]) -> CoreResult<ParsedEmail> {
         .or_else(|| in_reply_to.clone())
         .or_else(|| message_id_header.clone());
 
-    let text_html = extract_html_body(root);
-    let explicit_plain = extract_plain_body(root);
+    let text_html = extract_html_body(root, charset);
+    let explicit_plain = extract_plain_body(root, charset);
     let text_plain = explicit_plain.or_else(|| {
         text_html
             .as_deref()
@@ -254,11 +267,61 @@ fn extract_addresses(list: Option<AddressList<'_>>) -> Vec<EmailAddress> {
         .collect()
 }
 
-fn extract_plain_body(root: MessageRef<'_>) -> Option<String> {
+fn body_text(part: &MessagePart<'_>, forced: Option<Charset>) -> Option<String> {
+    if let Some(charset) = forced {
+        return Some(charset.decode(&part.decoded()).into_owned());
+    }
+    let text = part.text()?;
+    let label = part.content_type().and_then(|ct| ct.attribute("charset"))
+        .unwrap_or_default().to_ascii_lowercase();
+    let western = matches!(label.as_str(), "iso-8859-1" | "windows-1252" | "latin1" | "us-ascii");
+    let damaged = text.contains('\u{fffd}');
+    if !damaged && !western && !matches!(label.as_str(), "windows-1251" | "cp1251") {
+        return Some(text.into_owned());
+    }
+    // Work on transfer-decoded bytes, never on a string after lossy UTF-8 conversion.
+    let bytes = part.decoded();
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        if utf8.chars().any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё')) {
+            return Some(utf8.to_owned());
+        }
+        return Some(text.into_owned());
+    }
+    if matches!(part.kind(), PartKind::Html) {
+        static META: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)<meta\b[^>]*?charset\s*=\s*["']?([a-z0-9._-]+)"#)
+                .ok()
+        });
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+        if let Some(declared) = META.as_ref().and_then(|re| re.captures(&head))
+            .and_then(|cap| Charset::from_label(cap[1].as_bytes())) {
+            let (decoded, malformed) = declared.decode_checked(&bytes);
+            if !malformed && !decoded.contains('\u{fffd}') {
+                return Some(decoded.into_owned());
+            }
+        }
+    }
+    if !damaged && !western {
+        return Some(text.into_owned());
+    }
+    let fallback = Charset::Windows1251.decode(&bytes);
+    let mut run = 0;
+    let mut longest = 0;
+    for c in fallback.chars() {
+        run = if matches!(c, 'А'..='я' | 'ё' | 'Ё') { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    if longest >= 3 && !fallback.contains('\u{fffd}') {
+        return Some(fallback.into_owned());
+    }
+    Some(text.into_owned())
+}
+
+fn extract_plain_body(root: MessageRef<'_>, charset: Option<Charset>) -> Option<String> {
     let mut chunks = Vec::new();
     for part in root.text_body() {
         if matches!(part.kind(), PartKind::Text) {
-            if let Some(text) = part.text() {
+            if let Some(text) = body_text(&part, charset) {
                 let normalized = text.replace("\r\n", "\n");
                 if !normalized.trim().is_empty() {
                     chunks.push(normalized);
@@ -273,13 +336,13 @@ fn extract_plain_body(root: MessageRef<'_>) -> Option<String> {
     }
 }
 
-fn extract_html_body(root: MessageRef<'_>) -> Option<String> {
+fn extract_html_body(root: MessageRef<'_>, charset: Option<Charset>) -> Option<String> {
     let mut chunks = Vec::new();
     for part in root.html_body() {
         if matches!(part.kind(), PartKind::Html) {
-            if let Some(html) = part.text() {
+            if let Some(html) = body_text(&part, charset) {
                 if !html.trim().is_empty() {
-                    chunks.push(html.into_owned());
+                    chunks.push(html);
                 }
             }
         }
@@ -306,8 +369,8 @@ fn extract_attachments_and_nested(
 
         if let PartKind::Message(nested) = part.kind() {
             let nested_from = extract_addresses(nested.from()).into_iter().next();
-            let nested_plain = extract_plain_body(nested).or_else(|| {
-                extract_html_body(nested)
+            let nested_plain = extract_plain_body(nested, None).or_else(|| {
+                extract_html_body(nested, None)
                     .as_deref()
                     .map(html_to_text)
                     .map(|s| s.trim().to_owned())

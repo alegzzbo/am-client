@@ -21,6 +21,26 @@ pub fn show_and_focus_main_window(app: &AppHandle) {
 
 /// Updates the system tray tooltip with the live total unread email count.
 pub fn update_tray_unread(app: &AppHandle, total_unread: i64) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main") {
+        let badge = (total_unread > 0).then(|| {
+            let mut pixels = Vec::with_capacity(16 * 16 * 4);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let d = (2 * x - 15) * (2 * x - 15) + (2 * y - 15) * (2 * y - 15);
+                    pixels.extend_from_slice(match d {
+                        0..=144 => &[240, 54, 75, 255],
+                        145..=240 => &[255, 255, 255, 255],
+                        _ => &[0, 0, 0, 0],
+                    });
+                }
+            }
+            tauri::image::Image::new_owned(pixels, 16, 16)
+        });
+        if let Err(err) = window.set_overlay_icon(badge) {
+            debug!(%err, "taskbar indicator unavailable");
+        }
+    }
     let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) else {
         return;
     };

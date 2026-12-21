@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CopyAttachment } from "./CopyAttachment";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Database,
@@ -334,6 +335,7 @@ export function AllAttachmentsModal({
                       <div>{formatMessageDate(item.date_ts)}</div>
                     </div>
                     <div className="flex items-center gap-1">
+                      <CopyAttachment file={item} id={item.id}/>
                       <button type="button" onClick={() => onOpenAttachment(item, true)}
                         className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-blue-300 hover:bg-slate-800">
                         Открыть в Windows

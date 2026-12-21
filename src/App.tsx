@@ -109,6 +109,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
   const [showSenderHistory, setShowSenderHistory] = useState(false);
+  const [ruleSeed, setRuleSeed] = useState<{ sender: string; subject: string; spam: boolean } | null>(null);
   const [previewFile, setPreviewFile] = useState<Attachment | AllAttachmentItem | null>(null);
   const [previewError, setPreviewError] = useState("");
   const openingFiles = useRef(new Set<string>());
@@ -565,7 +566,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const contactSuggestionsQuery = useQuery({
     queryKey: ["contactSuggestions", senderId],
     queryFn: () => mailApi.suggestContacts(null, senderId, 120),
-    enabled: tauriReady && (!readerId || Boolean(composer)),
+    enabled: tauriReady && Boolean(composer),
     staleTime: 60_000,
   });
 
@@ -662,6 +663,23 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     };
     return () => { unsubscribe(); channel.close(); };
   }, [tauriReady, queryClient, invalidateMailData]);
+
+  const redecodeMut = useMutation({
+    mutationFn: ({ id, charset }: { id: string; charset: string }) => mailApi.redecodeMessage(id, charset),
+    onSuccess: (detail) => {
+      queryClient.setQueryData(["messageDetail", detail.header.id], detail);
+      invalidateMailData();
+    },
+    onError: (err) => showToast("error", formatCommandError(err)),
+  });
+  const repairAttempts = useRef(new Set<string>());
+  useEffect(() => {
+    const header = selectedDetail?.header;
+    if (!header?.remote_uid || !header.snippet.includes("\uFFFD\uFFFD") ||
+        repairAttempts.current.has(header.id) || redecodeMut.isPending) return;
+    repairAttempts.current.add(header.id);
+    redecodeMut.mutate({ id: header.id, charset: "auto" });
+  }, [selectedDetail, redecodeMut]);
 
   const createAccountMut = useMutation({
     mutationFn: (req: CreateAccountRequest) => mailApi.createAccount(req),
@@ -2040,6 +2058,13 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         ) : (
           <ReadingPane
             key={selectedMessageId}
+            onCreateFilter={spam => {
+              if (!selectedDetail) return;
+              setRuleSeed({ sender: selectedSenderEmail, subject: selectedDetail.header.subject, spam });
+              openRulesModal();
+            }}
+            decoding={redecodeMut.isPending}
+            onDecode={(id, charset) => redecodeMut.mutate({ id, charset })}
             onPopOut={readerId ? undefined : popOut}
             detail={selectedDetail}
             isLoading={detailQuery.isLoading}
@@ -2148,6 +2173,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         {/* Mail Rules Engine Modal (SPEC.md §8) */}
         {rulesModalOpen && (
           <RulesModal
+            seed={ruleSeed}
             open={rulesModalOpen}
             accounts={accounts}
             activeAccountId={activeAccountId}
@@ -2170,7 +2196,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               await deleteRuleMut.mutateAsync(id);
             }}
             onRunRules={(req) => runRulesMut.mutateAsync(req)}
-            onClose={closeRulesModal}
+            onClose={() => { setRuleSeed(null); closeRulesModal(); }}
           />
         )}
 

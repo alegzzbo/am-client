@@ -78,6 +78,56 @@ fn sample_message(account_id: &str, folder_id: &str, remote_uid: Option<i64>, su
 }
 
 #[test]
+fn settings_transfer_maps_accounts_and_folders_without_credentials() {
+    use crate::core::{rules, settings};
+    let src = Database::open_in_memory().expect("db");
+    let file = src.with_tx(|tx| {
+        let account = create_account(tx, &sample_account("transfer@example.org"))?;
+        upsert_folder(tx, &sample_folder(&account.id, "Spam", "Junk", FolderType::Spam))?;
+        rules::create_rule(tx, &rules::UpsertMailRuleRequest {
+            account_id: Some(account.id),
+            name: "Спам".into(),
+            priority: 10,
+            enabled: true,
+            match_mode: rules::RuleMatchMode::All,
+            stop_processing: true,
+            conditions: vec![rules::RuleCondition::FromEquals("ivan.petrov@company-mail.ru".into())],
+            actions: vec![rules::RuleAction::MoveToSpam, rules::RuleAction::SuppressNotification],
+        })?;
+        settings::export(tx)
+    }).expect("export");
+    assert!(!file.to_string().contains("credential_ref"));
+    assert!(!file.to_string().contains("am-client:transfer"));
+    let dst = Database::open_in_memory().expect("db");
+    dst.with_tx(|tx| {
+        let account = create_account(tx, &sample_account("transfer@example.org"))?;
+        let inbox = upsert_folder(tx, &sample_folder(&account.id, "Inbox", "INBOX", FolderType::Inbox))?;
+        let spam = upsert_folder(tx, &sample_folder(&account.id, "Spam", "Junk", FolderType::Spam))?;
+        for _ in 0..2 {
+            settings::import(tx, serde_json::from_value(file.clone())?)?;
+        }
+        let active = rules::list_rules(tx, Some(&account.id))?;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].account_id.as_deref(), Some(account.id.as_str()));
+        let input = sample_message(&account.id, &inbox.id, Some(99), "Example", 1);
+        let msg = save_message_full(tx, &input, Some("text"), None, &[])?;
+        let mut similar = msg.clone();
+        similar.header.from_addr = "not-ivan.petrov@company-mail.ru".into();
+        assert!(!rules::evaluate_rule(&active[0], &similar)?);
+        let outcome = rules::apply_rules_to_message(tx, &active, &msg.header.id)?;
+        assert!(outcome.suppress_notification);
+        assert_eq!(outcome.moved_to_folder_id.as_deref(), Some(spam.id.as_str()));
+        Ok(())
+    }).expect("restore");
+    let mut invalid = file;
+    invalid["preferences"]["undo_send_seconds"] = 42.into();
+    invalid["rules"][0]["conditions"] = serde_json::json!([]);
+    assert!(dst.with_tx(|tx| settings::import(tx, serde_json::from_value(invalid)?)).is_err());
+    let after = dst.with_conn(settings::export).expect("after rollback");
+    assert_eq!(after["preferences"]["undo_send_seconds"], 7);
+}
+
+#[test]
 fn cached_imap_folders_have_readable_distinct_labels_and_unicode_search() {
     let db = Database::open_in_memory().expect("db");
     db.with_tx(|tx| {

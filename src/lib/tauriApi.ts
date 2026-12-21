@@ -145,6 +145,8 @@ export const mailApi = {
     invoke<MessagePreview[]>("message_previews", { ids, query }),
   getMessageDetail: (messageId: string) =>
     invoke<MessageDetail>("get_message_detail", { messageId }),
+  redecodeMessage: (messageId: string, charset: string) =>
+    invoke<MessageDetail>("redecode_message", { messageId, charset }),
   openMessageWindow: (messageId: string) =>
     invoke<void>("open_message_window", { messageId }),
   listThreadMessages: (accountId: string, threadId: string) =>
@@ -155,6 +157,8 @@ export const mailApi = {
     invoke<AttachmentPayload>("get_attachment", { attachmentId }),
   openAttachment: (attachmentId: string, nestedIndex?: number) =>
     invoke<void>("open_attachment", { attachmentId, nestedIndex }),
+  copyAttachment: (attachmentId: string, nestedIndex?: number) =>
+    invoke<void>("open_attachment", { attachmentId, nestedIndex, copy: true }),
   attachmentBytes: (attachmentId: string, nestedIndex?: number) =>
     invoke<ArrayBuffer>("attachment_bytes", { attachmentId, nestedIndex }),
   previewAttachedEmail: (attachmentId: string) =>
@@ -218,6 +222,9 @@ export const mailApi = {
     invoke<Tag[]>("list_message_tags", { messageId }),
 
   // Notifications & Window Focus
+  windowsStartup: (enabled?: boolean) => invoke<boolean>("windows_startup", { enabled }),
+  exportSettings: () => invoke<import("./settingsFile").SettingsFile>("export_settings"),
+  importSettings: (file: import("./settingsFile").SettingsFile) => invoke<void>("import_settings", { file }),
   getNotificationSettings: (scopeId?: string | null) =>
     invoke<NotificationSettings>("get_notification_settings", {
       scopeId: scopeId ?? null,

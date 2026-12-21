@@ -92,6 +92,15 @@ pub async fn get_message_detail(
 }
 
 #[tauri::command]
+pub async fn redecode_message(
+    state: State<'_, AppState>,
+    message_id: String,
+    charset: String,
+) -> Result<MessageDetail, CommandError> {
+    state.service.redecode_message(message_id, charset).await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn open_message_window(
     app: AppHandle,
     state: State<'_, AppState>,

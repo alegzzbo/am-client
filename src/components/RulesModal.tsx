@@ -15,6 +15,7 @@ import type {
 } from "../types/mail";
 
 interface RulesModalProps {
+  seed: { sender: string; subject: string; spam: boolean } | null;
   open: boolean;
   accounts: Account[];
   activeAccountId: string | null;
@@ -30,6 +31,7 @@ interface RulesModalProps {
 }
 
 const CONDITION_TYPES: { id: RuleCondition["type"]; label: string }[] = [
+  { id: "from_equals", label: "Адрес отправителя равен" },
   { id: "from_contains", label: "Отправитель содержит" },
   { id: "from_regex", label: "Отправитель (RegExp)" },
   { id: "to_cc_contains", label: "Получатели содержат" },
@@ -39,6 +41,7 @@ const CONDITION_TYPES: { id: RuleCondition["type"]; label: string }[] = [
 ];
 
 const ACTION_TYPES: { id: RuleAction["type"]; label: string }[] = [
+  { id: "move_to_spam", label: "Переместить в спам" },
   { id: "move_to_folder", label: "Переместить в папку" },
   { id: "copy_to_folder", label: "Копировать в папку" },
   { id: "mark_as_read", label: "Пометить прочитанным" },
@@ -76,6 +79,7 @@ function makeDefaultAction(
 }
 
 export function RulesModal({
+  seed,
   open,
   accounts,
   activeAccountId,
@@ -93,18 +97,18 @@ export function RulesModal({
   const headingId = useId();
 
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(seed ? (seed.spam ? "Спам от " : "Письма от ") + seed.sender : "");
   const [accountId, setAccountId] = useState<string>(activeAccountId ?? "");
-  const [priority, setPriority] = useState("100");
+  const [priority, setPriority] = useState(seed?.spam ? "10" : "100");
   const [enabled, setEnabled] = useState(true);
   const [matchMode, setMatchMode] = useState<RuleMatchMode>("all");
-  const [stopProcessing, setStopProcessing] = useState(false);
+  const [stopProcessing, setStopProcessing] = useState(Boolean(seed?.spam));
   const [conditions, setConditions] = useState<RuleCondition[]>([
-    { type: "from_contains", value: "" },
+    seed ? { type: "from_equals", value: seed.sender } : { type: "from_contains", value: "" },
   ]);
-  const [actions, setActions] = useState<RuleAction[]>([
-    { type: "mark_as_read" },
-  ]);
+  const [actions, setActions] = useState<RuleAction[]>(seed?.spam
+    ? [{ type: "move_to_spam" }, { type: "suppress_notification" }]
+    : [{ type: seed ? "set_flag" : "mark_as_read" }]);
   const [error, setError] = useState<string | null>(null);
   const [runReport, setRunReport] = useState<string | null>(null);
 
@@ -156,6 +160,11 @@ export function RulesModal({
       return;
     }
     const parsedPriority = Number.parseInt(priority, 10);
+    if (actions.some(a => a.type === "move_to_spam") && accountId === activeAccountId &&
+        !folders.some(f => f.folder_type === "spam")) {
+      setError("Сервер не сообщил папку спама. Выберите «Переместить в папку» и укажите её вручную.");
+      return;
+    }
     if (actions.some((a) => a.type === "play_sound" && !a.file)) {
       setError("Выберите звуковой файл для правила.");
       return;
@@ -181,6 +190,7 @@ export function RulesModal({
         await onUpdateRule(editingId, req);
       } else {
         await onCreateRule(req);
+        if (seed) onClose();
       }
       resetForm();
     } catch (err) {
@@ -420,6 +430,15 @@ export function RulesModal({
           {/* Conditions */}
           <fieldset className="space-y-2 rounded-lg border border-slate-800 p-2.5">
             <legend className="px-1 font-medium text-slate-300">Условия</legend>
+            {seed && <div className="mb-2 flex flex-wrap gap-2 text-blue-300">
+              <button type="button" onClick={() => setConditions([{ type: "from_equals", value: seed.sender }])}>По адресу</button>
+              <button type="button" disabled={!seed.subject} onClick={() => setConditions([{ type: "subject_contains", value: seed.subject }])}>По теме</button>
+              <button type="button" disabled={!seed.subject} onClick={() => {
+                setMatchMode("all");
+                setConditions([{ type: "from_equals", value: seed.sender }, { type: "subject_contains", value: seed.subject }]);
+              }}>Адрес и тема</button>
+              <p className="w-full text-slate-400">Правило будет действовать на новые письма. Для старых используйте запуск по папке.</p>
+            </div>}
             {conditions.map((cond, idx) => (
               <div key={idx} className="flex items-center gap-2">
                 <select

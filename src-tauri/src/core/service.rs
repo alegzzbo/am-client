@@ -1124,6 +1124,51 @@ impl MailService {
             .await
     }
 
+    pub async fn redecode_message(&self, id: String, charset: String) -> CoreResult<MessageDetail> {
+        let (header, folder) = self.db.with_conn_async(move |conn| {
+            let header = db_get_message_header(conn, &id)?;
+            let folder = db_get_folder(conn, &header.folder_id)?;
+            Ok((header, folder))
+        }).await?;
+        let uid = header.remote_uid.and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| CoreError::InvalidInput("Оригинал недоступен на сервере".into()))?;
+        let cfg = self.build_account_imap_config(&header.account_id, None).await?;
+        let remote = timeout(Duration::from_secs(90), async {
+            let mut imap = AsyncImapClient::connect(&cfg).await?;
+            let mailbox = imap.select_folder(&folder.remote_name).await?;
+            if folder.uid_validity.is_some() && folder.uid_validity != mailbox.uid_validity.map(i64::from) {
+                return Err(CoreError::Sync("Папка изменилась. Синхронизируйте почту.".into()));
+            }
+            let result = imap.fetch_messages(&folder.remote_name, &[uid]).await;
+            let _ = imap.logout().await;
+            result?.into_iter().find(|msg| msg.uid == uid)
+                .ok_or_else(|| CoreError::NotFound("Письмо отсутствует на сервере".into()))
+        }).await.map_err(|_| CoreError::Imap("Истекло время получения оригинала".into()))??;
+        let auto = charset == "auto";
+        let parsed = tokio::task::spawn_blocking(move ||
+            crate::core::mime::parse_eml_with_charset(&remote.raw_rfc822, Some(&charset))
+        ).await??;
+        if parsed.message_id_header != header.message_id_header ||
+            (parsed.text_plain.is_none() && parsed.text_html.is_none()) {
+            return Err(CoreError::Sync("Не удалось подтвердить содержимое оригинала".into()));
+        }
+        if auto && parsed.snippet.contains('\u{fffd}') {
+            return Err(CoreError::MimeParse("Выберите кодировку вручную.".into()));
+        }
+        self.db.with_tx_async(move |tx| {
+            let changed = tx.execute(
+                "UPDATE messages SET snippet = ?1 WHERE id = ?2 AND folder_id = ?3 AND remote_uid = ?4",
+                rusqlite::params![parsed.snippet, header.id, header.folder_id, uid],
+            )?;
+            if changed != 1 {
+                return Err(CoreError::Sync("Письмо перемещено или удалено".into()));
+            }
+            crate::core::db::messages::upsert_message_body(tx, &header.id,
+                parsed.text_plain.as_deref(), parsed.text_html.as_deref())?;
+            db_get_message_detail(tx, &header.id)
+        }).await
+    }
+
     pub async fn get_attachment(&self, attachment_id: &str) -> CoreResult<AttachmentPayload> {
         let cached = self.read_cached_attachment(attachment_id).await?;
         if cached.bytes.is_some() {
@@ -2242,9 +2287,23 @@ impl MailService {
             }
         };
 
-        self.db
-            .with_conn_async(move |conn| backup_database_to_path(conn, &dest))
-            .await
+        let source = self.db.with_conn_async(|conn| {
+            Ok(conn.path().filter(|s| !s.is_empty()).map(PathBuf::from))
+        }).await?;
+        if let Some(path) = source {
+            // In WAL mode a separate reader can take a consistent snapshot without
+            // holding the UI connection's mutex for the entire VACUUM.
+            return tokio::task::spawn_blocking(move || {
+                if dest.exists() && dest.canonicalize()? == path.canonicalize()? {
+                    return Err(CoreError::InvalidInput("Выберите другой файл для копии".into()));
+                }
+                let conn = rusqlite::Connection::open_with_flags(
+                    path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )?;
+                backup_database_to_path(&conn, &dest)
+            }).await?;
+        }
+        self.db.with_conn_async(move |conn| backup_database_to_path(conn, &dest)).await
     }
 
     // -------------------------------------------------------------------------

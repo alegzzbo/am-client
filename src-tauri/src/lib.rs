@@ -64,6 +64,11 @@ pub fn run() {
             let state = AppState::new(service);
 
             tray::setup_tray(app)?;
+            if std::env::args_os().any(|arg| arg == "--tray") {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.hide()?;
+                }
+            }
 
             let worker_service = Arc::clone(&state.service);
             let worker_sink = Arc::new(TauriEventSink::new(app.handle().clone()));
@@ -113,6 +118,7 @@ pub fn run() {
             commands::mail::message_index,
             commands::mail::message_previews,
             commands::mail::get_message_detail,
+            commands::mail::redecode_message,
             commands::mail::open_message_window,
             commands::mail::list_thread_messages,
             commands::mail::save_draft,
@@ -137,6 +143,9 @@ pub fn run() {
             commands::rules::run_mail_rules,
             commands::rules::list_message_tags,
             commands::rules::get_notification_settings,
+            commands::settings::export_settings,
+            commands::settings::import_settings,
+            commands::settings::windows_startup,
             commands::sounds::import_sound,
             commands::sounds::test_notification,
             commands::rules::save_notification_settings,

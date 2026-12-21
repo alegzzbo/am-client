@@ -2,6 +2,19 @@ use super::{parse_eml, parse_eml_async};
 use crate::core::error::CoreError;
 
 #[test]
+fn repairs_broken_charset_after_transfer_decoding() {
+    for label in ["utf-8", "us-ascii", "iso-8859-1", "unknown"] {
+        let raw = format!("From: test@example.org\r\nContent-Type: text/plain; charset={label}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=CF=F0=E8=E2=E5=F2");
+        let mail = parse_eml(raw.as_bytes()).expect("legacy");
+        assert_eq!(mail.snippet, "Привет");
+        assert_eq!(mail.text_plain.as_deref(), Some("Привет"));
+    }
+    let raw = b"From: a@example.org\r\nContent-Type: text/html\r\n\r\n<meta charset=koi8-r><p>\xf0\xd2\xc9\xd7\xc5\xd4</p>";
+    assert!(parse_eml(raw).expect("koi8-r").text_html.expect("html").contains("Привет"));
+    assert!(super::parse_eml_with_charset(raw, Some("bad-label")).is_err());
+}
+
+#[test]
 fn parses_utf8_cyrillic_plain_email_and_threading_headers() {
     let raw = concat!(
         "From: =?UTF-8?B?0JjQstCw0L0g0J/QtdGC0YDQvtCy?= <ivan@example.ru>\r\n",

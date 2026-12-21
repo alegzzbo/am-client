@@ -4,6 +4,7 @@ import { formatCommandError, mailApi } from "../lib/tauriApi";
 import { previewType } from "../lib/attachmentUtils";
 import type { AttachedEmail, Attachment } from "../types/mail";
 import { SafeHtmlFrame } from "./SafeHtmlFrame";
+import { CopyAttachment } from "./CopyAttachment";
 
 export function AttachmentPreview({ file, initialError, onClose }: {
   file: Pick<Attachment, "id" | "content_type" | "filename">; initialError: string; onClose: () => void;
@@ -68,6 +69,7 @@ export function AttachmentPreview({ file, initialError, onClose }: {
       className="m-auto w-[86vw] max-w-5xl rounded-xl border border-slate-700 bg-slate-900 text-sm text-slate-100 backdrop:bg-black/60">
       <header className="flex items-center gap-4 border-b border-slate-700 p-3">
         <span className="mr-auto truncate">{file.filename}</span>
+        <CopyAttachment file={file} id={file.id}/>
         <button type="button" disabled={opening} className="flex shrink-0 items-center gap-1 text-blue-300"
           onClick={() => void openWindows()}>
           <ExternalLink size={16}/> {opening ? "Открываем…" : "Открыть в Windows"}
@@ -95,6 +97,7 @@ export function AttachmentPreview({ file, initialError, onClose }: {
           {mail.attachments.length > 0 && <div className="flex flex-wrap gap-2">
             {mail.attachments.map((part, i) => (
               <div key={i} className="flex max-w-full gap-1">
+              <CopyAttachment file={part} id={file.id} index={i}/>
               <button type="button" className="text-blue-300" title="Открыть в Windows"
                 disabled={opening} onClick={() => void openWindows(i)}><ExternalLink size={15}/></button>
               <button type="button" className="flex min-w-0 items-center gap-2 rounded-md border border-slate-700 px-2 py-1 text-xs text-blue-300 hover:bg-slate-800"

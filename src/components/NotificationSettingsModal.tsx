@@ -1,6 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Bell, X } from "lucide-react";
 import { SoundPicker } from "./SoundPicker";
+import { useQueryClient } from "@tanstack/react-query";
+import { mailApi, formatCommandError } from "../lib/tauriApi";
+import { readSettings, saveSettings, type SettingsFile } from "../lib/settingsFile";
 
 import type {
   NotificationScopeFilter,
@@ -42,6 +45,29 @@ export function NotificationSettingsModal({
 }: NotificationSettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const headingId = useId();
+  const cache = useQueryClient();
+  const [startup, setStartup] = useState<boolean | null>(null);
+  const [originalStartup, setOriginalStartup] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<SettingsFile | null>(null);
+  const [notice, setNotice] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void mailApi.windowsStartup().then(value => {
+      setStartup(value);
+      setOriginalStartup(value);
+    }).catch(err => setNotice(formatCommandError(err)));
+  }, [open]);
+
+  const transfer = async (operation: () => Promise<void>) => {
+    setBusy(true);
+    setNotice("");
+    try { await operation(); }
+    catch (err) { setNotice(formatCommandError(err)); }
+    finally { setBusy(false); }
+  };
 
   const [enabled, setEnabled] = useState(true);
   const [auto, setAuto] = useState(true);
@@ -106,6 +132,9 @@ export function NotificationSettingsModal({
     }
 
     try {
+      if (startup !== null && startup !== originalStartup) {
+        setOriginalStartup(await mailApi.windowsStartup(startup));
+      }
       await onSave({
         sync_interval_minutes: auto ? Number(interval) : 0,
         messages_per_folder: downloadAll ? settings?.messages_per_folder ?? 500 : Number(limit),
@@ -123,7 +152,7 @@ export function NotificationSettingsModal({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatCommandError(err));
     }
   };
 
@@ -158,6 +187,11 @@ export function NotificationSettingsModal({
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4 px-5 py-4 text-xs">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={startup ?? false} disabled={startup === null}
+            className="accent-blue-500" onChange={e => setStartup(e.target.checked)}/>
+          Запускать AM Client в трее при входе в Windows
+        </label>
         <fieldset className="space-y-3 rounded-lg border border-slate-700 p-3">
           <legend className="px-1 font-medium text-slate-200">Все почтовые ящики</legend>
           <label className="flex items-center gap-2">
@@ -300,6 +334,35 @@ export function NotificationSettingsModal({
           />
         </div>
 
+        <fieldset className="space-y-2 rounded-lg border border-slate-700 p-3" disabled={busy || isSaving || soundBusy}>
+          <legend className="px-1 font-medium">Перенос настроек</legend>
+          <p className="text-slate-400">Сохранённые настройки, серверы, правила, звуки, шаблоны, подписи, макросы и папки. Пароли, токены и письма в файл не входят. Автозапуск настраивается на каждом компьютере отдельно.</p>
+          <div className="flex gap-2">
+            <button type="button" className="rounded border border-slate-600 px-2 py-1 hover:bg-slate-800"
+              onClick={() => void transfer(async () => saveSettings(await mailApi.exportSettings()))}>Экспорт в JSON</button>
+            <button type="button" className="rounded border border-slate-600 px-2 py-1 hover:bg-slate-800"
+              onClick={() => picker.current?.click()}>Импорт из JSON</button>
+            <input ref={picker} hidden type="file" accept=".json,application/json" onChange={e => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              setPending(null);
+              if (file) void transfer(async () => setPending(await readSettings(file)));
+            }}/>
+          </div>
+          {pending && <div className="space-y-2 rounded bg-slate-950 p-3">
+            <p>Ящиков — {pending.accounts.length}, правил — {pending.rules.length}, шаблонов — {pending.templates.length}, подписей — {pending.signatures.length}.</p>
+            <p className="text-amber-200">Импортируйте только свой файл. Настройки и одноимённые записи будут обновлены. Правила могут удалять письма, шаблоны могут добавлять получателей.</p>
+            <button type="button" className="mr-3 rounded bg-blue-600 px-2 py-1" onClick={() => void transfer(async () => {
+              await mailApi.importSettings(pending);
+              setPending(null);
+              await cache.invalidateQueries();
+              setNotice("Настройки импортированы.");
+            })}>Применить импорт</button>
+            <button type="button" onClick={() => setPending(null)}>Отмена</button>
+          </div>}
+          {busy && <p role="status">Обработка настроек…</p>}
+          {notice && <p role="status" className="break-words text-blue-200">{notice}</p>}
+        </fieldset>
         {error && (
           <div
             role="alert"
@@ -319,7 +382,7 @@ export function NotificationSettingsModal({
           </button>
           <button
             type="submit"
-            disabled={isSaving || soundBusy}
+            disabled={isSaving || soundBusy || busy || Boolean(pending)}
             className="rounded-md bg-blue-600 px-4 py-1.5 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
           >
             {isSaving ? "Сохранение..." : "Сохранить"}

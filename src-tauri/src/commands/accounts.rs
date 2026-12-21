@@ -157,21 +157,16 @@ fn launch_system_browser(url: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "Start-Process -FilePath $env:AM_OPEN_URL",
-            ])
-            .env("AM_OPEN_URL", trimmed)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|err| format!("failed to launch system browser: {err}"))?;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let url: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+        // SAFETY: the validated URL is a live NUL-terminated UTF-16 string.
+        let result = unsafe {
+            ShellExecuteW(null_mut(), windows_sys::w!("open"), url.as_ptr(), null(), null(), SW_SHOWNORMAL)
+        } as isize;
+        if result <= 32 {
+            return Err(format!("Windows не открыла ссылку (код {result}). Проверьте браузер по умолчанию."));
+        }
     }
     #[cfg(target_os = "macos")]
     {

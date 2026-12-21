@@ -23,7 +23,7 @@ pub(super) fn folder_label(name: &str, remote_name: &str) -> String {
         "sent" | "sent items" | "sent mail" => "Отправленные".into(),
         "drafts" | "draft" => "Черновики".into(),
         "trash" | "deleted" | "deleted items" | "bin" => "Корзина".into(),
-        "spam" | "junk" | "junk e-mail" => "Спам".into(),
+        "spam" | "junk" | "junk e-mail" | "junk email" | "нежелательная почта" => "Спам".into(),
         "archive" | "archives" => "Архив".into(),
         _ => label,
     }

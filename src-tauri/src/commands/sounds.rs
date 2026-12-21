@@ -122,7 +122,6 @@ pub fn play(app: &AppHandle, file: Option<&str>) -> Result<(), String> {
     }
 }
 
-#[cfg(any(windows, test))]
 fn is_sound_name(file: &str) -> bool {
     file.ends_with(".wav")
         && file
@@ -131,6 +130,33 @@ fn is_sound_name(file: &str) -> bool {
         && file
             .get(..36)
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+pub(super) fn export_clip(app: &AppHandle, file: &str) -> Option<String> {
+    if !is_sound_name(file) {
+        return None;
+    }
+    let data = std::fs::read(sounds_dir(app).ok()?.join(file)).ok()?;
+    let pcm = data.get(44..)?;
+    (pcm.len() <= RATE as usize * 60 && data == wav(pcm)).then(|| STANDARD.encode(pcm))
+}
+
+pub(super) fn restore_clip(app: &AppHandle, file: &str, encoded: &str) -> Result<(), String> {
+    if !is_sound_name(file) || encoded.len() > RATE as usize * 80 {
+        return Err("Повреждён звук в файле настроек".into());
+    }
+    let pcm = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
+    if pcm.is_empty() || pcm.len() % 2 != 0 {
+        return Err("Повреждена звуковая дорожка".into());
+    }
+    let dir = sounds_dir(app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(file);
+    if !path.exists() {
+        use std::io::Write;
+        std::fs::File::create_new(path).and_then(|mut f| f.write_all(&wav(&pcm))).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]

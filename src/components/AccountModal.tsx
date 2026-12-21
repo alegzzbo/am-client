@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { readSettings, type Profile } from "../lib/settingsFile";
 import {
   CheckCircle2,
   ExternalLink,
@@ -63,6 +64,7 @@ export function AccountModal({
   const [hostsManuallyEdited, setHostsManuallyEdited] = useState(false);
 
   const [email, setEmail] = useState("");
+  const [profiles, setProfiles] = useState<Profile[]>([]);
   const [displayName, setDisplayName] = useState("");
   const [imapHost, setImapHost] = useState("");
   const [imapPort, setImapPort] = useState("993");
@@ -517,6 +519,33 @@ export function AccountModal({
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-3.5 px-5 py-4 text-xs">
+        {!editingAccount && <div className="space-y-2">
+          <label className="cursor-pointer text-blue-300 hover:underline">Заполнить из файла настроек…
+            <input hidden type="file" accept=".json,application/json" onChange={async event => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              try {
+                const imported = await readSettings(file);
+                setProfiles(imported.accounts);
+                setError(imported.accounts.length ? null : "В файле нет почтовых ящиков");
+              } catch (err) { setError(formatCommandError(err)); }
+            }}/>
+          </label>
+          {profiles.length > 0 && <>
+            <p className="text-amber-200">Проверьте адреса серверов перед вводом пароля. Для каждого ящика нужно войти заново.</p>
+            {profiles.map(p => <button key={p.id} type="button" disabled={oauthPending}
+              className="block rounded border border-slate-700 px-2 py-1 text-left hover:bg-slate-800"
+              onClick={() => {
+                setHostsManuallyEdited(true);
+                setSecret(""); setOauthResult(null); setDetectedProvider(null);
+                setEmail(p.email); setDisplayName(p.display_name); setAuthType(p.auth_type);
+                setImapHost(p.imap_host); setImapPort(String(p.imap_port)); setImapSecurity(null);
+                setSmtpHost(p.smtp_host); setSmtpPort(String(p.smtp_port)); setSmtpSecurity(null);
+                setVerifyConnection(true);
+              }}>{p.email} · {p.imap_host} / {p.smtp_host}</button>)}
+          </>}
+        </div>}
         <div className="flex flex-wrap items-center gap-1.5">
           <button type="button" className={`rounded-md border px-2.5 py-1 ${!detectedProvider ? "border-blue-500 bg-blue-500/15 text-blue-200" : "border-slate-700 text-slate-300"}`}
             onClick={() => {

@@ -93,7 +93,7 @@ export function parseAddressJson(rawJson: string): ParsedAddress[] {
  * Extracts a normalized lowercase email address from `"Display Name <user@host>"` or `"user@host"`.
  */
 export function extractEmailAddress(fromAddr: string): string {
-  const angleMatch = /<([^>]+)>/.exec(fromAddr);
+  const angleMatch = /<([^<>]+)>\s*$/.exec(fromAddr);
   if (angleMatch && angleMatch[1]) {
     return angleMatch[1].trim().toLowerCase();
   }

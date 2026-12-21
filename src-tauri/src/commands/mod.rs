@@ -5,6 +5,7 @@ pub mod events;
 pub mod extras;
 pub mod mail;
 pub mod rules;
+pub mod settings;
 pub mod sounds;
 pub mod sync;
 pub mod updates;

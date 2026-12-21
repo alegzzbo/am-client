@@ -824,7 +824,7 @@ pub fn classify_folder(attrs: &[NameAttribute<'_>], remote_name: &str) -> Folder
         "sent" | "sent items" | "sent mail" | "отправленные" => FolderType::Sent,
         "drafts" | "draft" | "черновики" => FolderType::Drafts,
         "trash" | "deleted" | "deleted items" | "bin" | "корзина" => FolderType::Trash,
-        "spam" | "junk" | "junk e-mail" | "спам" => FolderType::Spam,
+        "spam" | "junk" | "junk e-mail" | "junk email" | "спам" | "нежелательная почта" => FolderType::Spam,
         _ => FolderType::Custom,
     }
 }

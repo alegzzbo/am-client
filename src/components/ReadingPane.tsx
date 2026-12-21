@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { CopyAttachment } from "./CopyAttachment";
 import {
   Calendar,
   Check,
@@ -7,6 +8,8 @@ import {
   Download,
   ExternalLink,
   Eye,
+  Filter,
+  ShieldAlert,
   FolderInput,
   Forward,
   HelpCircle,
@@ -55,6 +58,9 @@ import { HighlightText } from "./HighlightText";
 import { SafeHtmlFrame } from "./SafeHtmlFrame";
 
 interface ReadingPaneProps {
+  onCreateFilter: (spam: boolean) => void;
+  decoding: boolean;
+  onDecode: (id: string, charset: string) => void;
   onPopOut?: (messageId: string) => void;
   detail: MessageDetail | null;
   isLoading: boolean;
@@ -103,6 +109,9 @@ interface ReadingPaneProps {
 }
 
 export function ReadingPane({
+  onCreateFilter,
+  decoding,
+  onDecode,
   onPopOut,
   detail,
   isLoading,
@@ -226,6 +235,14 @@ export function ReadingPane({
         >
           <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
           Переслать как вложение
+        </button>
+        <button type="button" title="Создать фильтр на основе письма" onClick={() => onCreateFilter(false)}
+          className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs hover:bg-slate-800">
+          <Filter size={14}/> Фильтр
+        </button>
+        <button type="button" title="Создать правило для спама" onClick={() => onCreateFilter(true)}
+          className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-amber-300 hover:bg-slate-800">
+          <ShieldAlert size={14}/> В спам…
         </button>
 
         <div className="mx-1 h-4 w-px bg-slate-800" aria-hidden="true" />
@@ -522,13 +539,25 @@ export function ReadingPane({
 
         {/* Subject & Envelope Metadata */}
         <div className="mb-4 border-b border-slate-800 pb-4">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <h2 className="text-lg font-semibold tracking-tight text-slate-50">
               <HighlightText
                 text={header.subject || "(Без темы)"}
                 terms={highlightTerms}
               />
             </h2>
+            {header.remote_uid != null && (
+              <select aria-label="Кодировка письма" title="Получить оригинал с сервера и заново декодировать текст"
+                value="" disabled={decoding} onChange={event => onDecode(header.id, event.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 p-1 text-[11px] text-slate-300">
+                <option disabled value="">{decoding ? "Загрузка оригинала…" : "Кодировка"}</option>
+                <option value="auto">Определить автоматически</option>
+                <option value="windows-1251">Кириллица · Windows-1251</option>
+                <option value="koi8-r">Кириллица · KOI8-R</option>
+                <option value="iso-8859-5">Кириллица · ISO-8859-5</option>
+                <option value="utf-8">UTF-8</option>
+              </select>
+            )}
             {showHtml && (
               <button
                 type="button"
@@ -786,6 +815,7 @@ export function ReadingPane({
                       {formatBytes(att.size_bytes)}
                     </span>
                   </button>
+                  <CopyAttachment file={att} id={att.id}/>
                   <button type="button" title="Открыть в Windows" aria-label={"Открыть в Windows " + att.filename}
                     onClick={() => onOpenAttachment(att, true)}
                     className="border-l border-slate-700 px-2 text-blue-300 hover:bg-slate-800">
@@ -897,6 +927,7 @@ export function ReadingPane({
                       <ul className="space-y-1">
                         {senderHistory.attachments.map((att) => (
                           <li key={att.id} className="flex items-center gap-1">
+                            <CopyAttachment file={att} id={att.id}/>
                             <button type="button" title="Открыть в Windows" aria-label={"Открыть в Windows " + att.filename}
                               className="p-1 text-blue-300" onClick={() => onOpenAttachment(att, true)}>
                               <ExternalLink size={15}/>

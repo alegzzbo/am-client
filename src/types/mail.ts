@@ -397,6 +397,7 @@ export interface DesktopNotificationEvent {
 export type RuleMatchMode = "all" | "any";
 
 export type RuleCondition =
+  | { type: "from_equals"; value: string }
   | { type: "from_contains"; value: string }
   | { type: "from_regex"; value: string }
   | { type: "to_cc_contains"; value: string }
@@ -412,6 +413,7 @@ export type RuleAction =
   | { type: "set_flag" }
   | { type: "add_tag"; tag_name: string; color?: string | null }
   | { type: "move_to_trash" }
+  | { type: "move_to_spam" }
   | { type: "delete_permanent" }
   | { type: "play_sound"; file: string }
   | { type: "suppress_notification" };

@@ -58,6 +58,7 @@ impl FromStr for RuleMatchMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum RuleCondition {
+    FromEquals(String),
     FromContains(String),
     FromRegex(String),
     ToCcContains(String),
@@ -85,6 +86,7 @@ pub enum RuleAction {
         color: Option<String>,
     },
     MoveToTrash,
+    MoveToSpam,
     DeletePermanent,
     SuppressNotification,
     PlaySound { file: String },
@@ -208,6 +210,9 @@ fn validate_rule_request(req: &UpsertMailRuleRequest) -> CoreResult<()> {
     }
     // Validate regex patterns eagerly so invalid rules cannot be saved.
     for cond in &req.conditions {
+        if matches!(cond, RuleCondition::FromEquals(value) if !value.contains('@') || value.chars().any(char::is_whitespace)) {
+            return Err(CoreError::InvalidInput("Введите полный адрес отправителя".into()));
+        }
         if let RuleCondition::FromRegex(pattern) = cond {
             RegexBuilder::new(pattern)
                 .case_insensitive(true)
@@ -438,6 +443,10 @@ pub fn evaluate_rule(rule: &MailRule, detail: &MessageDetail) -> CoreResult<bool
 fn evaluate_condition(cond: &RuleCondition, detail: &MessageDetail) -> CoreResult<bool> {
     let hdr = &detail.header;
     match cond {
+        RuleCondition::FromEquals(address) => {
+            let sender = extract_angle_email(&hdr.from_addr).unwrap_or(&hdr.from_addr);
+            Ok(sender.trim().eq_ignore_ascii_case(address.trim()))
+        }
         RuleCondition::FromContains(needle) => Ok(contains_ci(&hdr.from_addr, needle)),
         RuleCondition::FromRegex(pattern) => {
             let re = RegexBuilder::new(pattern)
@@ -478,7 +487,7 @@ fn evaluate_condition(cond: &RuleCondition, detail: &MessageDetail) -> CoreResul
 }
 
 fn extract_angle_email(from_addr: &str) -> Option<&str> {
-    let start = from_addr.find('<')? + 1;
+    let start = from_addr.rfind('<')? + 1;
     let end = from_addr[start..].find('>')? + start;
     let candidate = from_addr[start..end].trim();
     (!candidate.is_empty()).then_some(candidate)
@@ -555,6 +564,9 @@ fn apply_single_action(
         RuleAction::MoveToFolder { folder_id } => {
             if folder_id != &header.folder_id {
                 let target_folder = get_folder(conn, folder_id)?;
+                if target_folder.account_id != header.account_id {
+                    return Ok(());
+                }
                 move_message_to_folder(conn, message_id, folder_id, None)?;
                 if let Some(uid) = header.remote_uid.and_then(|u| u32::try_from(u).ok()) {
                     enqueue_rule_sync(
@@ -574,6 +586,9 @@ fn apply_single_action(
         RuleAction::CopyToFolder { folder_id } => {
             if folder_id != &header.folder_id {
                 let target_folder = get_folder(conn, folder_id)?;
+                if target_folder.account_id != header.account_id {
+                    return Ok(());
+                }
                 let copy_upsert = UpsertMessage {
                     id: None,
                     account_id: header.account_id.clone(),
@@ -671,6 +686,16 @@ fn apply_single_action(
             let tag = add_tag_to_message(conn, message_id, tag_name, color.as_deref())?;
             outcome.tags_added.push(tag.name);
             outcome.actions_applied += 1;
+        }
+        RuleAction::MoveToSpam => {
+            if matches!(current_folder.folder_type, FolderType::Inbox | FolderType::Custom) {
+                if let Some(spam) = list_folders(conn, &header.account_id)?.into_iter()
+                    .find(|f| f.folder_type == FolderType::Spam)
+                {
+                    apply_single_action(conn, message_id,
+                        &RuleAction::MoveToFolder { folder_id: spam.id }, outcome)?;
+                }
+            }
         }
         RuleAction::MoveToTrash => {
             let folders = list_folders(conn, &header.account_id)?;

@@ -1,5 +1,21 @@
 import test from "node:test";
 import { Virtualizer } from "@tanstack/react-virtual";
+import { parseSettings } from "../settingsFile.ts";
+
+test("settings import validates file type, profile ports and required sections", () => {
+  const file = {
+    format: "am-client-settings-v1", preferences: { scope_id: "global" },
+    accounts: [{ email: "u@example.org", display_name: "Тест", imap_host: "mail", imap_port: 993,
+      smtp_host: "mail", smtp_port: 465, auth_type: "password" }],
+    folders: [], rules: [], templates: [], signatures: [], actions: [], searches: [],
+  };
+  assert.deepEqual(parseSettings("\uFEFF" + JSON.stringify(file)), file);
+  assert.throws(() => parseSettings("{}"));
+  assert.throws(() => parseSettings(JSON.stringify({ ...file, rules: null })));
+  assert.throws(() => parseSettings(JSON.stringify({ ...file, format: "other" })));
+  file.accounts[0].imap_port = 70000;
+  assert.throws(() => parseSettings(JSON.stringify(file)));
+});
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
 import { hasCalendarData, messageFromWindow, readDelay, shouldOpenSeparate, undoDraft } from "../reader.ts";
