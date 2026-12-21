@@ -13,6 +13,7 @@ import { opensInWindows } from "./lib/attachmentUtils";
 import { droppedIds } from "./lib/messageDrag";
 import { SearchToolbar } from "./components/SearchToolbar";
 import { SidebarPane } from "./components/SidebarPane";
+import { usePaneLayout } from "./components/usePaneLayout";
 
 const AccountModal = lazy(() =>
   import("./components/AccountModal").then((m) => ({ default: m.AccountModal })),
@@ -136,8 +137,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     searchQuery,
     quickFilter,
     threadMode,
-    sidebarWidth,
-    listWidth,
     composer,
     composerSession,
     accountModalOpen,
@@ -164,8 +163,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     setSearchQuery,
     setQuickFilter,
     toggleThreadMode,
-    setSidebarWidth,
-    setListWidth,
     openComposer,
     updateComposer,
     closeComposer,
@@ -462,6 +459,14 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     () => buildThreadList(listQuery.data ?? [], threadMode),
     [listQuery.data, threadMode],
   );
+  // Keep the conversation selected even when the reader shows an older reply.
+  // Actions in the reader still target the actual open message.
+  const threadId = selectedDetail?.header.thread_id;
+  const selectedRowId = useMemo(() => {
+    if (!threadMode || !threadId?.trim()) return selectedMessageId;
+    return listItems.find(item => item.representative.thread_id === threadId)?.representative.id
+      ?? selectedMessageId;
+  }, [listItems, threadMode, threadId, selectedMessageId]);
 
   const threadQuery = useQuery({
     queryKey: [
@@ -1519,10 +1524,12 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   // Global keyboard shortcuts (SPEC.md §5 Stage 2)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || previewFile || e.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (e.isComposing || previewFile || e.defaultPrevented || document.querySelector("dialog[open]") ||
+          (CSS.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) return;
 
       const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      const key = /^[а-яё]$/i.test(e.key) && /^Key[A-Z]$/.test(e.code)
+        ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
       if (composer && !(mod && key === "n")) return;
 
       if (readerId && mod && ["k", "n"].includes(key)) return;
@@ -1597,14 +1604,14 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         return;
 
       if (mod || composer || e.defaultPrevented) return;
-      if (!readerId && e.key === "Enter" && selectedMessageId && !target?.closest("button, a")) {
+      if (!readerId && e.key === "Enter" && selectedMessageId && !target?.closest("button, a, summary")) {
         e.preventDefault();
         void popOut(selectedMessageId);
       } else if (!readerId && (key === "j" || e.key === "ArrowDown")) {
         e.preventDefault();
         if (listItems.length === 0) return;
         const idx = listItems.findIndex(
-          (i) => i.representative.id === selectedMessageId,
+          (i) => i.representative.id === selectedRowId,
         );
         const nextIdx = idx < 0 ? 0 : Math.min(listItems.length - 1, idx + 1);
         handleSelectMessage(listItems[nextIdx].representative.id);
@@ -1612,7 +1619,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         e.preventDefault();
         if (listItems.length === 0) return;
         const idx = listItems.findIndex(
-          (i) => i.representative.id === selectedMessageId,
+          (i) => i.representative.id === selectedRowId,
         );
         const prevIdx = idx <= 0 ? 0 : idx - 1;
         handleSelectMessage(listItems[prevIdx].representative.id);
@@ -1656,33 +1663,12 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     handleReply,
     handleSelectMessage,
     listItems,
+    selectedRowId,
     selectedDetail,
     selectedMessageId,
   ]);
 
-  // Split-pane drag resizing
-  const startResize = (
-    pane: "sidebar" | "list",
-    startX: number,
-    initialWidth: number,
-  ) => {
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      const delta = moveEvent.clientX - startX;
-      if (pane === "sidebar") {
-        setSidebarWidth(initialWidth + delta);
-      } else {
-        setListWidth(initialWidth + delta);
-      }
-    };
-    const onMouseUp = () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-      document.body.style.cursor = "";
-    };
-    document.body.style.cursor = "col-resize";
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-  };
+  const layout = usePaneLayout();
 
   const allowExternalImages = selectedDetail
     ? Boolean(
@@ -1892,7 +1878,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         {!readerId && <>
         {/* Column 1: Accounts, Folders, Smart Folders & Tags */}
         <SidebarPane
-          width={sidebarWidth}
+          width={layout.sidebar}
           accounts={accounts}
           activeAccountId={activeAccountId}
           folders={folders}
@@ -1949,17 +1935,11 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         />
 
         {/* Split Handle 1 */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Изменить ширину панели папок"
-          onMouseDown={(e) => startResize("sidebar", e.clientX, sidebarWidth)}
-          className="w-1 shrink-0 cursor-col-resize bg-transparent transition hover:bg-blue-500/50"
-        />
+        <div {...layout.separator("sidebar")} />
 
         {/* Column 2: Search + Virtualized Message List */}
         <section
-          style={{ width: listWidth }}
+          style={{ width: layout.list }}
           aria-label="Поиск и список писем"
           className="flex h-full shrink-0 flex-col border-r border-slate-800 bg-slate-950"
         >
@@ -1984,7 +1964,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             key={JSON.stringify([activeFolderId, debouncedQuery, quickFilter, threadMode])}
             folderName={activeView?.name ?? "Почта"}
             items={listItems}
-            selectedMessageId={selectedMessageId}
+            selectedMessageId={selectedRowId}
             selectedMessageIds={selectedMessageIds}
             selectionAnchorId={selectionAnchorId}
             folders={folders}
@@ -2010,13 +1990,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         </section>
 
         {/* Split Handle 2 */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Изменить ширину списка писем"
-          onMouseDown={(e) => startResize("list", e.clientX, listWidth)}
-          className="w-1 shrink-0 cursor-col-resize bg-transparent transition hover:bg-blue-500/50"
-        />
+        <div {...layout.separator("list")} />
 
         </>}
         {/* Column 3: Composer OR Reading Pane */}

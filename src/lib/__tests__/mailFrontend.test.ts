@@ -1,6 +1,22 @@
 import test from "node:test";
 import { Virtualizer } from "@tanstack/react-virtual";
 import { parseSettings, readBackup } from "../settingsFile.ts";
+import { defaultWidths, fitWidths, resizeWidths } from "../paneLayout.ts";
+
+test("pane layout keeps the reader visible and restores preferred widths", () => {
+  for (const preferred of [defaultWidths, { sidebar: 400, list: 620 }, { sidebar: 180, list: 260 }]) {
+    for (const width of [900, 1024, 1280, 1366, 1920]) {
+      const visible = fitWidths(width, preferred);
+      for (const panes of [visible, resizeWidths(width, visible, "sidebar", 600), resizeWidths(width, visible, "list", 800)]) {
+        assert.ok(panes.sidebar >= 180 && panes.list >= 260);
+        assert.ok(width - panes.sidebar - panes.list - 8 >= 400);
+        assert.deepEqual(fitWidths(width, panes), panes);
+      }
+    }
+    assert.deepEqual(fitWidths(1920, preferred), preferred);
+  }
+  assert.deepEqual(fitWidths(1366, { sidebar: NaN, list: Infinity }), defaultWidths);
+});
 
 test("backup import rejects empty and oversized files before reading them", async () => {
   for (const size of [0, 96 * 1024 * 1024 + 1]) {

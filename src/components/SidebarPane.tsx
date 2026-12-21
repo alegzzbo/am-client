@@ -193,7 +193,7 @@ export function SidebarPane({
   return (
     <aside
       style={{ width }}
-      className="flex h-full shrink-0 flex-col border-r border-slate-800 bg-slate-950 select-none"
+      className="mail-sidebar flex h-full shrink-0 flex-col border-r border-slate-800 bg-slate-950 select-none"
       aria-label="Аккаунты и папки"
     >
       <div className="border-b border-slate-800 px-2 py-2">
@@ -312,7 +312,7 @@ export function SidebarPane({
             Подключить ящик IMAP/SMTP
           </button>
         ) : (
-          <ul className="space-y-0.5">
+          <ul className="max-h-[22vh] space-y-0.5 overflow-y-auto">
             {accounts.map((acc) => {
               const isActive = acc.id === activeAccountId;
               return (
@@ -327,10 +327,10 @@ export function SidebarPane({
                         : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
                     }`}
                   >
-                    <span className="truncate text-xs font-medium">
+                    <span className="max-w-full truncate text-xs font-medium" title={acc.email}>
                       {acc.display_name || acc.email}
                     </span>
-                    {acc.display_name && acc.display_name.trim().toLowerCase() !== acc.email.toLowerCase() && <span className="truncate text-[11px] text-slate-400">
+                    {acc.display_name && acc.display_name.trim().toLowerCase() !== acc.email.toLowerCase() && <span className="max-w-full truncate text-[11px] text-slate-400" title={acc.email}>
                       {acc.email}
                     </span>}
                   </button>

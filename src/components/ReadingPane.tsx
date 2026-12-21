@@ -1,34 +1,9 @@
 import { useState } from "react";
 import { CopyAttachment } from "./CopyAttachment";
+import { MessageToolbar } from "./MessageToolbar";
 import {
-  Calendar,
-  Check,
-  CheckSquare,
-  Clock,
-  Download,
-  ExternalLink,
-  Eye,
-  Filter,
-  ShieldAlert,
-  FolderInput,
-  Forward,
-  HelpCircle,
-  History,
-  Lock,
-  Mail,
-  MailOpen,
-  Maximize2,
-  MapPin,
-  Paperclip,
-  Pin,
-  Plus,
-  Reply,
-  ShieldCheck,
-  Star,
-  Tag as TagIcon,
-  Trash2,
-  X,
-  Zap,
+  Calendar, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Download, ExternalLink,
+  HelpCircle, Layers, Lock, Mail, MapPin, Paperclip, Plus, ShieldCheck, Tag as TagIcon, X,
 } from "lucide-react";
 
 import { formatEventDateTimeRange } from "../lib/calendarUtils";
@@ -57,7 +32,7 @@ import type {
 import { HighlightText } from "./HighlightText";
 import { SafeHtmlFrame } from "./SafeHtmlFrame";
 
-interface ReadingPaneProps {
+export interface ReadingPaneProps {
   onCreateFilter: (spam: boolean) => void;
   decoding: boolean;
   onDecode: (id: string, charset: string) => void;
@@ -108,56 +83,16 @@ interface ReadingPaneProps {
   onAllowImagesForSender: (senderEmail: string) => void;
 }
 
-export function ReadingPane({
-  onCreateFilter,
-  decoding,
-  onDecode,
-  onPopOut,
-  detail,
-  isLoading,
-  folders,
-  allTags,
-  messageTags,
-  quickActions,
-  highlightTerms,
-  threadMessages,
-  threadMode,
-  icsInvites,
-  cryptoStatus,
-  senderHistory,
-  senderHistoryLoading,
-  showSenderHistory,
-  isThreadWatched,
-  allowExternalImages,
-  onToggleWatchThread,
-  onToggleSenderHistory,
-  onSelectMessage,
-  onDownloadHistoryAttachment,
-  onRespondIcsInvite,
-  onCreateTaskFromEmail,
-  onRunQuickAction,
-  onOpenQuickActionsManager,
-  onReply,
-  onForward,
-  onToggleRead,
-  onToggleFlag,
-  onTogglePin,
-  onSnooze,
-  onMoveMessage,
-  onDeleteMessage,
-  onAddTag,
-  onRemoveTag,
-  onOpenAttachment,
-  onSaveAttachment,
-  onExportEml,
-  onAllowImagesForMessage,
-  onAllowImagesForSender,
-}: ReadingPaneProps) {
+export function ReadingPane(props: ReadingPaneProps) {
+  const {
+    detail, isLoading, allTags, messageTags, highlightTerms, threadMessages, threadMode, icsInvites,
+    cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages,
+    onToggleSenderHistory, onSelectMessage, onDownloadHistoryAttachment, onRespondIcsInvite,
+    onAddTag, onRemoveTag, onOpenAttachment, onSaveAttachment, onAllowImagesForMessage, onAllowImagesForSender,
+  } = props;
   const [preferPlain, setPreferPlain] = useState(false);
   const [originalColorsId, setOriginalColorsId] = useState<string | null>(null);
-  const [showSnoozeMenu, setShowSnoozeMenu] = useState(false);
   const [showTagMenu, setShowTagMenu] = useState(false);
-  const [showMacroMenu, setShowMacroMenu] = useState(false);
   const [customTagInput, setCustomTagInput] = useState("");
 
   if (isLoading) {
@@ -191,325 +126,30 @@ export function ReadingPane({
   const showHtml = hasHtml && (!preferPlain || !hasPlain);
   const originalColors = originalColorsId === header.id;
 
-  const scheduleSnoozeHours = (hours: number) => {
-    const targetTs = Math.floor(Date.now() / 1000) + hours * 3600;
-    onSnooze(header.id, targetTs);
-    setShowSnoozeMenu(false);
-  };
+  const position = threadMessages.findIndex(message => message.id === header.id);
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
-      {/* Action Toolbar */}
-      <header className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/70 px-4 py-2">
-        {onPopOut && (
-          <button type="button" onClick={() => onPopOut(header.id)}
-            title="Открыть в отдельном окне (Enter)" aria-label="Открыть в отдельном окне"
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 px-2 py-1.5 text-xs text-blue-200 hover:bg-slate-800">
-            <Maximize2 size={14}/> В окно
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => onReply(detail)}
-          title="Ответить (R)"
-          className="inline-flex items-center gap-1.5 rounded-md bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500 focus-visible:outline-2 focus-visible:outline-blue-400"
-        >
-          <Reply className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Ответить</span>
-        </button>
+    <main className="mail-reader flex min-w-0 flex-1 flex-col bg-slate-950">
+      <MessageToolbar key={header.id} {...props} detail={detail} showHtml={showHtml}
+        originalColors={originalColors}
+        toggleColors={() => setOriginalColorsId(originalColors ? null : header.id)}
+        toggleFormat={() => setPreferPlain(showHtml)} />
 
-        <button
-          type="button"
-          onClick={() => onForward(detail)}
-          title="Переслать (F)"
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-blue-400"
-        >
-          <Forward className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Переслать</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onForward(detail, true)}
-          title="Переслать письмо как вложение (.eml)"
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
-        >
-          <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-          Переслать как вложение
-        </button>
-        <button type="button" title="Создать фильтр на основе письма" onClick={() => onCreateFilter(false)}
-          className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs hover:bg-slate-800">
-          <Filter size={14}/> Фильтр
-        </button>
-        <button type="button" title="Создать правило для спама" onClick={() => onCreateFilter(true)}
-          className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-amber-300 hover:bg-slate-800">
-          <ShieldAlert size={14}/> В спам…
-        </button>
-
-        <div className="mx-1 h-4 w-px bg-slate-800" aria-hidden="true" />
-
-        <button
-          type="button"
-          onClick={() => onToggleRead(header.id, !header.is_read)}
-          title={
-            header.is_read
-              ? "Отметить непрочитанным"
-              : "Отметить прочитанным"
-          }
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
-        >
-          {header.is_read ? (
-            <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-          ) : (
-            <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          <span>{header.is_read ? "Непрочитано" : "Прочитано"}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onToggleFlag(header.id, !header.is_flagged)}
-          aria-pressed={header.is_flagged}
-          title="Флаг"
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition hover:bg-slate-800 ${
-            header.is_flagged ? "text-amber-400" : "text-slate-300"
-          }`}
-        >
-          <Star
-            className={`h-3.5 w-3.5 ${header.is_flagged ? "fill-amber-400" : ""}`}
-            aria-hidden="true"
-          />
-          <span>Флаг</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onTogglePin(header.id, !header.is_pinned)}
-          aria-pressed={header.is_pinned}
-          title="Закрепить сверху списка"
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition hover:bg-slate-800 ${
-            header.is_pinned ? "text-indigo-400" : "text-slate-300"
-          }`}
-        >
-          <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{header.is_pinned ? "Открепить" : "Закрепить"}</span>
-        </button>
-
-        {/* Snooze dropdown */}
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => setShowSnoozeMenu((v) => !v)}
-            aria-expanded={showSnoozeMenu}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition hover:bg-slate-800 ${
-              header.snoozed_until_ts ? "text-emerald-400" : "text-slate-300"
-            }`}
-          >
-            <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Отложить</span>
-          </button>
-
-          {showSnoozeMenu && (
-            <div className="absolute top-full left-0 z-30 mt-1 w-44 rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl">
-              <button
-                type="button"
-                onClick={() => scheduleSnoozeHours(1)}
-                className="flex w-full rounded px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-              >
-                На 1 час
-              </button>
-              <button
-                type="button"
-                onClick={() => scheduleSnoozeHours(4)}
-                className="flex w-full rounded px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-              >
-                На 4 часа
-              </button>
-              <button
-                type="button"
-                onClick={() => scheduleSnoozeHours(24)}
-                className="flex w-full rounded px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-              >
-                До завтра (+24ч)
-              </button>
-              {header.snoozed_until_ts !== null && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSnooze(header.id, null);
-                    setShowSnoozeMenu(false);
-                  }}
-                  className="flex w-full rounded px-2.5 py-1.5 text-left text-xs text-amber-300 hover:bg-slate-800"
-                >
-                  Снять отложение
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Move to folder selector */}
-        {folders.length > 1 && (
-          <div className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-950 px-2 py-1 text-xs text-slate-300">
-            <FolderInput className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-            <label htmlFor="move-folder-select" className="sr-only">
-              Переместить в папку
-            </label>
-            <select
-              id="move-folder-select"
-              value={header.folder_id}
-              onChange={(e) => {
-                if (e.target.value && e.target.value !== header.folder_id) {
-                  onMoveMessage(header.id, e.target.value);
-                }
-              }}
-              className="bg-transparent text-xs text-slate-200 focus:outline-none"
-            >
-              {folders.map((f) => (
-                <option key={f.id} value={f.id} className="bg-slate-900">
-                  {f.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {/* Quick Actions / Macros Dropdown (SPEC.md §12) */}
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => setShowMacroMenu((v) => !v)}
-            aria-expanded={showMacroMenu}
-            title="Быстрые действия (Ctrl+Shift+[1-9])"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-amber-300 transition hover:bg-slate-800"
-          >
-            <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Макросы</span>
-          </button>
-          {showMacroMenu && (
-            <div className="absolute top-full left-0 z-30 mt-1 w-56 rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl">
-              {quickActions.length === 0 ? (
-                <p className="px-2 py-1.5 text-[11px] text-slate-500">
-                  Макросов пока нет
-                </p>
-              ) : (
-                quickActions.map((qa) => (
-                  <button
-                    key={qa.id}
-                    type="button"
-                    onClick={() => {
-                      onRunQuickAction(qa.id, header.id);
-                      setShowMacroMenu(false);
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                  >
-                    <span className="truncate">{qa.name}</span>
-                    {qa.shortcut_slot && (
-                      <kbd className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[10px] text-amber-300">
-                        ⇧^{qa.shortcut_slot}
-                      </kbd>
-                    )}
-                  </button>
-                ))
-              )}
-              <div className="mt-1 border-t border-slate-800 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowMacroMenu(false);
-                    onOpenQuickActionsManager();
-                  }}
-                  className="flex w-full rounded px-2 py-1 text-left text-[11px] text-blue-400 hover:bg-slate-800"
-                >
-                  Настроить макросы...
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => onCreateTaskFromEmail(detail)}
-          title="Создать задачу на основе этого письма"
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
-        >
-          <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>В задачу</span>
-        </button>
-
-        {header.thread_id && (
-          <button
-            type="button"
-            onClick={() =>
-              onToggleWatchThread(
-                header.account_id,
-                header.thread_id!,
-                header.subject,
-                !isThreadWatched,
-              )
-            }
-            aria-pressed={isThreadWatched}
-            title="Приоритетно уведомлять при получении ответа в этой цепочке (Watch for Replies)"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition hover:bg-slate-800 ${
-              isThreadWatched
-                ? "bg-emerald-600/20 text-emerald-300"
-                : "text-slate-300 hover:text-slate-100"
-            }`}
-          >
-            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isThreadWatched ? "Отслеживается" : "Следить"}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={onToggleSenderHistory}
-          aria-pressed={showSenderHistory}
-          title="История переписки с отправителем"
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition hover:bg-slate-800 ${
-            showSenderHistory
-              ? "bg-blue-600/20 text-blue-300"
-              : "text-slate-300 hover:text-slate-100"
-          }`}
-        >
-          <History className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>История</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onExportEml(header.id)}
-          title="Сохранить письмо в формате .eml"
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
-        >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>.eml</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onDeleteMessage(header.id, false)}
-          title="Удалить (Delete)"
-          className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-rose-400 transition hover:bg-rose-950/60 hover:text-rose-300"
-        >
-          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Удалить</span>
-        </button>
-      </header>
-
-      {/* Scrollable Email Content + Optional Sender History Side Card (SPEC.md §12) */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <article className="flex-1 overflow-y-auto px-6 py-4">
-        {/* Thread Navigation Strip */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <article key={header.id} className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
         {threadMode && threadMessages.length > 1 && (
-          <section
-            aria-label="Сообщения в треде"
-            className="mb-4 rounded-lg border border-slate-800 bg-slate-900/60 p-2"
-          >
-            <div className="mb-1.5 px-1 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-              Цепочка ({threadMessages.length})
-            </div>
-            <ul className="space-y-1">
+          <section aria-label="Цепочка писем" className="relative mb-3 rounded-lg border border-slate-800 bg-slate-900/60">
+            <details className="group" onToggle={event => {
+              if (!event.currentTarget.open) return;
+              const active = event.currentTarget.querySelector<HTMLElement>('[aria-current="true"]');
+              active?.scrollIntoView({block:"nearest"});
+            }}>
+              <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 pr-20 text-xs text-blue-200 hover:bg-slate-800/60">
+                <Layers size={15}/> Цепочка
+                <span className="text-slate-400">{position >= 0 ? `${position + 1} из ${threadMessages.length}` : threadMessages.length}</span>
+                <ChevronDown size={14} className="group-open:rotate-180"/>
+              </summary>
+              <ul className="max-h-48 space-y-0.5 overflow-y-auto border-t border-slate-800 p-1">
               {threadMessages.map((tm) => {
                 const isCurrent = tm.id === header.id;
                 return (
@@ -517,6 +157,7 @@ export function ReadingPane({
                     <button
                       type="button"
                       onClick={() => onSelectMessage(tm.id)}
+                      aria-current={isCurrent}
                       className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                         isCurrent
                           ? "bg-blue-600/20 font-medium text-blue-200"
@@ -533,52 +174,27 @@ export function ReadingPane({
                   </li>
                 );
               })}
-            </ul>
+              </ul>
+            </details>
+            {position >= 0 && <div className="absolute top-0 right-1 flex h-8 items-center">
+              {[-1, 1].map(step => {
+                const neighbor = threadMessages[position + step];
+                const label = step < 0 ? "Предыдущее письмо в цепочке" : "Следующее письмо в цепочке";
+                return <button type="button" key={step} disabled={!neighbor} title={label} aria-label={label}
+                  onClick={() => onSelectMessage(neighbor.id)}
+                  className="rounded px-2 py-1 text-slate-300 hover:bg-slate-700 disabled:pointer-events-none disabled:opacity-30">
+                  {step < 0 ? <ChevronLeft size={16}/> : <ChevronRight size={16}/>}
+                </button>;
+              })}
+            </div>}
           </section>
         )}
 
-        {/* Subject & Envelope Metadata */}
-        <div className="mb-4 border-b border-slate-800 pb-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <h2 className="text-lg font-semibold tracking-tight text-slate-50">
-              <HighlightText
-                text={header.subject || "(Без темы)"}
-                terms={highlightTerms}
-              />
-            </h2>
-            {header.remote_uid != null && (
-              <select aria-label="Кодировка письма" title="Получить оригинал с сервера и заново декодировать текст"
-                value="" disabled={decoding} onChange={event => onDecode(header.id, event.target.value)}
-                className="rounded border border-slate-700 bg-slate-950 p-1 text-[11px] text-slate-300">
-                <option disabled value="">{decoding ? "Загрузка оригинала…" : "Кодировка"}</option>
-                <option value="auto">Определить автоматически</option>
-                <option value="windows-1251">Кириллица · Windows-1251</option>
-                <option value="koi8-r">Кириллица · KOI8-R</option>
-                <option value="iso-8859-5">Кириллица · ISO-8859-5</option>
-                <option value="utf-8">UTF-8</option>
-              </select>
-            )}
-            {showHtml && (
-              <button
-                type="button"
-                onClick={() => setOriginalColorsId(originalColors ? null : header.id)}
-                className="ml-auto shrink-0 rounded border border-slate-700 px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              >
-                {originalColors ? "Тёмный фон" : "Исходные цвета"}
-              </button>
-            )}
-            {hasHtml && hasPlain && (
-              <button
-                type="button"
-                onClick={() => setPreferPlain((v) => !v)}
-                className="shrink-0 rounded border border-slate-700 px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              >
-                {preferPlain ? "Показать HTML" : "Показать текст"}
-              </button>
-            )}
-          </div>
-
-          <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+        <div className="mb-3 border-b border-slate-800 pb-3">
+          <h2 className="text-lg font-semibold leading-snug tracking-tight text-slate-50 [overflow-wrap:anywhere]">
+            <HighlightText text={header.subject || "(Без темы)"} terms={highlightTerms}/>
+          </h2>
+          <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs [overflow-wrap:anywhere]">
             <dt className="text-slate-500">От:</dt>
             <dd className="font-medium text-slate-200">
               {header.from_addr || "Неизвестно"}
@@ -613,7 +229,7 @@ export function ReadingPane({
           </dl>
 
           {/* Message Tags Bar (SPEC.md §11) */}
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {messageTags.map((tag) => (
               <span
                 key={tag.id}
@@ -636,7 +252,13 @@ export function ReadingPane({
               </span>
             ))}
 
-            <div className="relative">
+            <div className="relative"
+              onBlur={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setShowTagMenu(false);
+              }}
+              onKeyDown={event => {
+                if (event.key === "Escape") setShowTagMenu(false);
+              }}>
               <button
                 type="button"
                 onClick={() => setShowTagMenu((v) => !v)}
@@ -792,26 +414,26 @@ export function ReadingPane({
         {attachments.length > 0 && (
           <section
             aria-label="Вложения"
-            className="mb-4 rounded-lg border border-slate-800 bg-slate-900/50 p-3"
+            className="mb-3"
           >
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+            <div className="sr-only">
               <Paperclip className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
               <span>Вложения ({attachments.length})</span>
             </div>
             <ul className="flex flex-wrap gap-2">
               {attachments.map((att) => (
-                <li key={att.id} className="inline-flex items-stretch overflow-hidden rounded-md border border-slate-700 bg-slate-950">
+                <li key={att.id} className="inline-flex max-w-full items-stretch overflow-hidden rounded-md border border-slate-700 bg-slate-900 [&>button:not(:first-child)]:shrink-0">
                   <button
                     type="button"
                     onClick={() => onOpenAttachment(att)}
                     title={"Открыть " + att.filename}
-                    className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs text-blue-200 transition hover:bg-slate-800"
+                    className="inline-flex min-w-0 items-center gap-2 px-2.5 py-1.5 text-xs text-blue-200 transition hover:bg-slate-800"
                   >
                     <Paperclip className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
                     <span className="max-w-[200px] truncate font-medium">
                       {att.filename}
                     </span>
-                    <span className="text-[11px] text-slate-400">
+                    <span className="shrink-0 text-[11px] text-slate-400">
                       {formatBytes(att.size_bytes)}
                     </span>
                   </button>
@@ -847,7 +469,7 @@ export function ReadingPane({
           />
         ) : hasPlain && body?.text_plain ? (
           <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-4">
-            <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-200">
+            <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
               <HighlightText text={body.text_plain} terms={highlightTerms} />
             </pre>
           </div>

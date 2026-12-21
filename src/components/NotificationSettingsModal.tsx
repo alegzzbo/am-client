@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Bell, LockKeyhole, X } from "lucide-react";
+import { Bell, LockKeyhole, RefreshCw, Settings2, ArrowLeftRight, X } from "lucide-react";
 import { SoundPicker } from "./SoundPicker";
 import { useQueryClient } from "@tanstack/react-query";
 import { mailApi, formatCommandError } from "../lib/tauriApi";
@@ -9,6 +9,13 @@ import type {
   NotificationScopeFilter,
   NotificationSettings,
 } from "../types/mail";
+
+const sections = [
+  { id: "sync", label: "Почта", Icon: RefreshCw },
+  { id: "alerts", label: "Уведомления", Icon: Bell },
+  { id: "transfer", label: "Перенос", Icon: ArrowLeftRight },
+] as const;
+type Section = typeof sections[number]["id"];
 
 interface NotificationSettingsModalProps {
   open: boolean;
@@ -47,6 +54,8 @@ export function NotificationSettingsModal({
 }: NotificationSettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const headingId = useId();
+  const [section, setSection] = useState<Section>(initialArchive ? "transfer" : "sync");
+  const content = useRef<HTMLDivElement>(null);
   const cache = useQueryClient();
   const [startup, setStartup] = useState<boolean | null>(null);
   const [originalStartup, setOriginalStartup] = useState<boolean | null>(null);
@@ -174,13 +183,15 @@ export function NotificationSettingsModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy || backup || pending) return;
+    if (busy || backup || pending || isSaving || soundBusy || section === "transfer") return;
     setError(null);
-    const threshold = Number.parseInt(stormThreshold, 10);
-    if (Number.isNaN(threshold) || threshold < 1 || threshold > 100) {
-      setError("Порог сводного уведомления должен быть от 1 до 100.");
+    const invalid = e.currentTarget.querySelector<HTMLInputElement>("input:invalid");
+    if (invalid) {
+      setSection(invalid.closest("[data-section=alerts]") ? "alerts" : "sync");
+      requestAnimationFrame(() => invalid.reportValidity());
       return;
     }
+    const threshold = Number(stormThreshold);
 
     try {
       if (startup !== null && startup !== originalStartup) {
@@ -199,7 +210,8 @@ export function NotificationSettingsModal({
         quiet_start_minute: timeStrToMinutes(quietStart, 23 * 60),
         quiet_end_minute: timeStrToMinutes(quietEnd, 7 * 60),
         scope_filter: scopeFilter,
-        storm_threshold: threshold,
+        storm_threshold: Number.isInteger(threshold) && threshold >= 1 && threshold <= 100
+          ? threshold : settings?.storm_threshold ?? 5,
       });
       onClose();
     } catch (err) {
@@ -218,13 +230,13 @@ export function NotificationSettingsModal({
         if (!busy && e.target === dialogRef.current) onClose();
       }}
       aria-labelledby={headingId}
-      className="m-auto max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl"
+      className="m-auto h-[min(580px,92vh)] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl open:flex"
     >
-      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+      <div className="flex shrink-0 items-center justify-between px-5 pt-4 pb-3">
         <div className="flex items-center gap-2">
-          <Bell className="h-4 w-4 text-blue-400" aria-hidden="true" />
+          <Settings2 className="h-4 w-4 text-blue-400" aria-hidden="true" />
           <h2 id={headingId} className="text-sm font-semibold text-slate-50">
-            Синхронизация и уведомления
+            Настройки почты
           </h2>
         </div>
         <button
@@ -238,7 +250,29 @@ export function NotificationSettingsModal({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-4 px-5 py-4 text-xs">
+      <div role="group" aria-label="Разделы настроек" className="mx-5 mb-2 flex shrink-0 gap-1 rounded-lg bg-slate-950/70 p-1">
+        {sections.map(({ id, label, Icon }) => (
+          <button type="button" key={id} aria-pressed={section === id}
+            disabled={busy || isSaving || soundBusy}
+            onClick={() => {
+              if (section === id) return;
+              if (section === "transfer") {
+                changeBackup(null);
+                setPending(null);
+              }
+              setSection(id);
+              setError(null);
+              content.current?.scrollTo(0,0);
+            }}
+            className={`inline-flex flex-1 items-center justify-center gap-2 rounded-md py-2 text-xs font-medium ${section === id
+              ? "bg-blue-600/25 text-blue-200 ring-1 ring-blue-500/50" : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"}`}>
+            <Icon size={15}/>{label}
+          </button>
+        ))}
+      </div>
+      <form noValidate onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col text-[13px]">
+        <div ref={content} className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
+        <section hidden={section !== "sync"} data-section="sync" className="space-y-4">
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={startup ?? false} disabled={startup === null}
             className="accent-blue-500" onChange={e => setStartup(e.target.checked)}/>
@@ -283,6 +317,8 @@ export function NotificationSettingsModal({
           </label>
           <p className="text-slate-400">От 0 до 60 секунд. При 0 письмо сразу передаётся на отправку.</p>
         </fieldset>
+        </section>
+        <section hidden={section !== "alerts"} data-section="alerts" className="space-y-3">
         <div className="space-y-2">
           <label className="flex items-center gap-2 text-slate-200">
             <input
@@ -322,7 +358,7 @@ export function NotificationSettingsModal({
             />
             <span>Не показывать уведомления в указанный интервал</span>
           </label>
-          <div className="grid grid-cols-2 gap-3 pt-1">
+          <div hidden={!quietEnabled} className="grid grid-cols-2 gap-3 pt-1">
             <div className="flex flex-col gap-1">
               <label htmlFor="quiet-start" className="text-slate-400">
                 Начало
@@ -371,22 +407,23 @@ export function NotificationSettingsModal({
           </select>
         </div>
 
-        <div className="flex flex-col gap-1">
+        <div className="flex items-center justify-between gap-2">
           <label htmlFor="notif-storm" className="text-slate-300">
             Объединять в сводку, если новых писем больше
           </label>
           <input
             id="notif-storm"
-            type="text"
-            inputMode="numeric"
+            type="number" min="1" max="100" required
             disabled={!enabled}
+            inputMode="numeric"
             value={stormThreshold}
             onChange={(e) => setStormThreshold(e.target.value)}
             className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 disabled:opacity-45"
           />
         </div>
 
-        <fieldset className="space-y-2 rounded-lg border border-slate-700 p-3" disabled={busy || isSaving || soundBusy}>
+        </section>
+        <fieldset hidden={section !== "transfer"} className="space-y-3 rounded-lg border border-slate-700 p-3" disabled={busy || isSaving || soundBusy}>
           <legend className="px-1 font-medium">Перенос на другой компьютер</legend>
           {!pending && !backup && <>
           <p className="flex items-center gap-1.5 font-medium"><LockKeyhole size={14}/>Ящики и настройки с паролями</p>
@@ -464,31 +501,32 @@ export function NotificationSettingsModal({
           {busy && <p role="status">Обработка настроек…</p>}
           {notice && <p role="status" className="break-words text-blue-200">{notice}</p>}
         </fieldset>
+        </div>
         {error && (
           <div
             role="alert"
-            className="rounded-md border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-rose-200"
+            className="mx-5 mb-2 rounded-md border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-rose-200"
           >
             {error}
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-slate-800 px-5 py-3">
           <button
             type="button"
             onClick={onClose}
             disabled={busy}
             className="rounded-md border border-slate-700 px-3 py-1.5 font-medium text-slate-300 hover:bg-slate-800"
           >
-            Отмена
+            {section === "transfer" ? "Закрыть" : "Отмена"}
           </button>
-          <button
+          {section !== "transfer" && <button
             type="submit"
             disabled={isSaving || soundBusy || busy || Boolean(pending) || Boolean(backup)}
             className="rounded-md bg-blue-600 px-4 py-1.5 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
           >
             {isSaving ? "Сохранение..." : "Сохранить"}
-          </button>
+          </button>}
         </div>
       </form>
     </dialog>

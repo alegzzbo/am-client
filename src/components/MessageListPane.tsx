@@ -240,7 +240,7 @@ export function MessageListPane({
                     e.target.value = "";
                   }
                 }}
-                className="bg-transparent text-[11px] text-slate-200 focus:outline-none"
+                className="max-w-44 bg-transparent text-[11px] text-slate-200 focus:outline-none"
               >
                 <option value="" className="bg-slate-900">
                   В папку...
@@ -271,7 +271,7 @@ export function MessageListPane({
                     e.target.value = "";
                   }
                 }}
-                className="bg-transparent text-[11px] text-slate-200 focus:outline-none"
+                className="max-w-44 bg-transparent text-[11px] text-slate-200 focus:outline-none"
               >
                 <option value="" className="bg-slate-900">
                   Метка...

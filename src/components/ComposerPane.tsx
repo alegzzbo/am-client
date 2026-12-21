@@ -254,9 +254,9 @@ export function ComposerPane({
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
       <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-4 py-2.5">
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <h2 className="text-sm font-semibold text-slate-100">{modeTitle}</h2>
-          <span className="text-xs text-slate-400">от {account.email}</span>
+          <span title={account.email} className="truncate text-xs text-slate-400">от {account.email}</span>
           {draftSavedAt && (
             <span className="text-[11px] text-slate-500">
               Черновик сохранён в {draftSavedAt}
@@ -832,7 +832,7 @@ function RecipientAutocompleteInput({
   };
 
   return (
-    <div className="relative flex-1">
+    <div className="relative min-w-0 flex-1">
       <input
         id={id}
         type="text"

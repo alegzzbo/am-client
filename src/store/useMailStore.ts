@@ -30,9 +30,6 @@ interface MailUiState {
   quickFilter: QuickFilter;
   threadMode: boolean;
 
-  sidebarWidth: number;
-  listWidth: number;
-
   composer: ComposerDraft | null;
   cancelledDrafts: ComposerDraft[];
   composerSession: number;
@@ -63,9 +60,6 @@ interface MailUiState {
   setSearchQuery: (query: string) => void;
   setQuickFilter: (filter: QuickFilter) => void;
   toggleThreadMode: () => void;
-
-  setSidebarWidth: (width: number) => void;
-  setListWidth: (width: number) => void;
 
   openComposer: (draft: ComposerDraft) => void;
   restoreCancelledDraft: (draft: ComposerDraft) => void;
@@ -112,9 +106,6 @@ export const useMailStore = create<MailUiState>((set) => ({
   searchQuery: "",
   quickFilter: "all",
   threadMode: true,
-
-  sidebarWidth: 248,
-  listWidth: 370,
 
   composer: null,
   cancelledDrafts: [],
@@ -173,12 +164,6 @@ export const useMailStore = create<MailUiState>((set) => ({
   setQuickFilter: (quickFilter) => set({ quickFilter }),
 
   toggleThreadMode: () => set((state) => ({ threadMode: !state.threadMode })),
-
-  setSidebarWidth: (width) =>
-    set({ sidebarWidth: Math.min(400, Math.max(180, Math.round(width))) }),
-
-  setListWidth: (width) =>
-    set({ listWidth: Math.min(620, Math.max(260, Math.round(width))) }),
 
   openComposer: (composer) => set((state) => ({
     composer, composerSession: state.composerSession + 1,

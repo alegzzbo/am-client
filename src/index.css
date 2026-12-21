@@ -1,5 +1,67 @@
 @import "tailwindcss";
 
+.mail-reader { container: reader / inline-size; }
+.mail-sidebar { container: sidebar / inline-size; }
+.mail-search { container: searchbar / inline-size; }
+.mail-search .clip-icon, .mail-search input::-webkit-search-cancel-button { display: none; }
+@container sidebar (width < 224px) {
+  .mail-sidebar kbd { display: none; }
+  .mail-sidebar > div:first-child button { padding-inline: 4px; }
+}
+@container searchbar (width < 302px) {
+  .mail-search :is(.thread-label, .clip-label) { display: none; }
+  .mail-search .clip-icon { display: inline; }
+  .mail-search [role="group"] button { padding-inline: 5px; }
+}
+.message-toolbar { gap: 2px; padding: 8px; }
+.message-toolbar > :is(button, label) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  height: 32px;
+  gap: 6px;
+  min-width: 30px;
+  padding: 0 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.message-toolbar > :is(button, label):hover,
+.message-toolbar > button:has(+ :popover-open) { background: #24334e; color: #fff; }
+.message-toolbar > .reply-action:hover { background: #3572e8; }
+.message-toolbar > i { height: 18px; width: 1px; margin: 0 3px; background: #334155; }
+.mail-actions button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 5px;
+  text-align: left;
+}
+.mail-actions button:hover, .mail-actions button:focus-visible { background: #24334e; }
+.mail-actions button[aria-pressed=true] { color: #93c5fd; }
+.mail-actions svg { width: 15px; height: 15px; }
+@container reader (width < 1080px) { .message-toolbar .wide-label { display: none; } }
+@container reader (width < 770px) { .message-toolbar .move-label { display: none; } }
+@container reader (width < 660px) { .message-toolbar .window-label { display: none; } }
+@container reader (width < 605px) {
+  .message-toolbar .more-label { display: none; }
+  .mail-reader article { padding: 12px; }
+}
+@container reader (width < 515px) { .message-toolbar .forward-action span { display: none; } }
+@container reader (width < 450px) { .message-toolbar .reply-action span { display: none; } }
+@container reader (width < 425px) {
+  .message-toolbar { gap: 1px; }
+  .message-toolbar > i { display: none; }
+}
+@container reader (width >= 820px) {
+  .message-toolbar { gap: 5px; padding-inline: 16px; }
+  .message-toolbar > :is(button, label) { padding-inline: 10px; }
+}
+@container reader (width < 740px) {
+  .mail-reader aside { position: absolute; inset: 0 0 0 auto; z-index: 20; background: #0f172a; box-shadow: -8px 0 30px #020617aa; }
+}
+
 @layer base {
   :root {
     color-scheme: dark;
