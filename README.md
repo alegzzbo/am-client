@@ -3,7 +3,7 @@
   <h1>AM Client</h1>
   <p><strong>Почтовый клиент для Windows с локальным поиском и работой без сети</strong></p>
 
-  [![Windows](https://github.com/alegzzbo/am-client/actions/workflows/build.yml/badge.svg)](https://github.com/alegzzbo/am-client/actions/workflows/build.yml)
+  [![Windows](https://github.com/alegzzbo/am-client/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/alegzzbo/am-client/actions/workflows/build.yml)
   [![Версия](https://img.shields.io/github/v/release/alegzzbo/am-client?label=Release&color=2563eb)](https://github.com/alegzzbo/am-client/releases/latest)
   ![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)
   ![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB)
