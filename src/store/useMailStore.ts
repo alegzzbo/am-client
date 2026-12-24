@@ -7,6 +7,28 @@ import type {
   SyncProgressEvent,
 } from "../types/mail";
 
+export const THREAD_MODE_STORAGE_KEY = "am-client:thread-mode";
+export const THREAD_EXPANDED_STORAGE_KEY = "am-client:thread-expanded";
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // Ignore when localStorage is unavailable (e.g. Node test runner).
+  }
+  return fallback;
+}
+
+function writeStoredBool(key: string, value: boolean): void {
+  try {
+    localStorage.setItem(key, value ? "true" : "false");
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
 export interface ToastNotice {
   id: string;
   kind: "info" | "success" | "error";
@@ -29,6 +51,7 @@ interface MailUiState {
   searchQuery: string;
   quickFilter: QuickFilter;
   threadMode: boolean;
+  threadExpanded: boolean;
 
   composer: ComposerDraft | null;
   cancelledDrafts: ComposerDraft[];
@@ -59,7 +82,10 @@ interface MailUiState {
   clearSelectedMessages: () => void;
   setSearchQuery: (query: string) => void;
   setQuickFilter: (filter: QuickFilter) => void;
+  setThreadMode: (enabled: boolean) => void;
   toggleThreadMode: () => void;
+  setThreadExpanded: (expanded: boolean) => void;
+  toggleThreadExpanded: () => void;
 
   openComposer: (draft: ComposerDraft) => void;
   restoreCancelledDraft: (draft: ComposerDraft) => void;
@@ -105,7 +131,8 @@ export const useMailStore = create<MailUiState>((set) => ({
 
   searchQuery: "",
   quickFilter: "all",
-  threadMode: true,
+  threadMode: readStoredBool(THREAD_MODE_STORAGE_KEY, true),
+  threadExpanded: readStoredBool(THREAD_EXPANDED_STORAGE_KEY, false),
 
   composer: null,
   cancelledDrafts: [],
@@ -163,7 +190,29 @@ export const useMailStore = create<MailUiState>((set) => ({
 
   setQuickFilter: (quickFilter) => set({ quickFilter }),
 
-  toggleThreadMode: () => set((state) => ({ threadMode: !state.threadMode })),
+  setThreadMode: (enabled) => {
+    writeStoredBool(THREAD_MODE_STORAGE_KEY, enabled);
+    set({ threadMode: enabled });
+  },
+
+  toggleThreadMode: () =>
+    set((state) => {
+      const next = !state.threadMode;
+      writeStoredBool(THREAD_MODE_STORAGE_KEY, next);
+      return { threadMode: next };
+    }),
+
+  setThreadExpanded: (expanded) => {
+    writeStoredBool(THREAD_EXPANDED_STORAGE_KEY, expanded);
+    set({ threadExpanded: expanded });
+  },
+
+  toggleThreadExpanded: () =>
+    set((state) => {
+      const next = !state.threadExpanded;
+      writeStoredBool(THREAD_EXPANDED_STORAGE_KEY, next);
+      return { threadExpanded: next };
+    }),
 
   openComposer: (composer) => set((state) => ({
     composer, composerSession: state.composerSession + 1,

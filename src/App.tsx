@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { hasCalendarData, readDelay, undoDraft } from "./lib/reader";
@@ -78,7 +78,12 @@ import {
   isTauriRuntime,
   subscribeToMailEvents,
 } from "./lib/tauriApi";
-import { useMailStore, type PendingUndoSend } from "./store/useMailStore";
+import {
+  THREAD_EXPANDED_STORAGE_KEY,
+  THREAD_MODE_STORAGE_KEY,
+  useMailStore,
+  type PendingUndoSend,
+} from "./store/useMailStore";
 import type {
   AllAttachmentItem,
   Attachment,
@@ -137,6 +142,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     searchQuery,
     quickFilter,
     threadMode,
+    threadExpanded,
     composer,
     composerSession,
     accountModalOpen,
@@ -162,7 +168,10 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     clearSelectedMessages,
     setSearchQuery,
     setQuickFilter,
+    setThreadMode,
     toggleThreadMode,
+    setThreadExpanded,
+    toggleThreadExpanded,
     openComposer,
     updateComposer,
     closeComposer,
@@ -198,11 +207,13 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const detailQuery = useQuery({
     queryKey: ["messageDetail", selectedMessageId],
     queryFn: () => mailApi.getMessageDetail(selectedMessageId!),
+    placeholderData: keepPreviousData,
     retry: false,
     enabled: tauriReady && Boolean(selectedMessageId),
   });
   const removed = (detailQuery.error as { code?: string } | null)?.code === "not_found";
-  const selectedDetail = removed ? null : detailQuery.data ?? null;
+  const selectedDetail = !selectedMessageId || removed ? null : detailQuery.data ?? null;
+  const isCurrentDetail = Boolean(selectedMessageId) && selectedDetail?.header.id === selectedMessageId;
   const activeAccountId = readerId ? selectedDetail?.header.account_id ?? composer?.accountId ?? null : mailboxAccountId;
   const activeFolderId = readerId ? selectedDetail?.header.folder_id ?? null : mailboxFolderId;
   const openingWindows = useRef(new Set<string>());
@@ -242,6 +253,25 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     const timer = setTimeout(() => clearToast(), 4500);
     return () => clearTimeout(timer);
   }, [toast, clearToast]);
+
+  // Keep thread grouping and expanded state synchronized across windows.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === THREAD_EXPANDED_STORAGE_KEY &&
+        (event.newValue === "true" || event.newValue === "false")
+      ) {
+        setThreadExpanded(event.newValue === "true");
+      } else if (
+        event.key === THREAD_MODE_STORAGE_KEY &&
+        (event.newValue === "true" || event.newValue === "false")
+      ) {
+        setThreadMode(event.newValue === "true");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [setThreadExpanded, setThreadMode]);
 
   // Countdown timer for Undo Send banner (SPEC.md §11).
   useEffect(() => {
@@ -592,7 +622,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const messageIcsQuery = useQuery({
     queryKey: ["messageIcs", selectedMessageId],
     queryFn: () => mailApi.parseMessageIcs(selectedMessageId!),
-    enabled: tauriReady && hasCalendarData(selectedDetail),
+    enabled: tauriReady && isCurrentDetail && hasCalendarData(selectedDetail),
     staleTime: 300_000,
   });
 
@@ -2059,7 +2089,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
           </main>
         ) : (
           <ReadingPane
-            key={selectedMessageId}
             onCreateFilter={spam => {
               if (!selectedDetail) return;
               setRuleSeed({ sender: selectedSenderEmail, subject: selectedDetail.header.subject, spam });
@@ -2069,16 +2098,18 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             onDecode={(id, charset) => redecodeMut.mutate({ id, charset })}
             onPopOut={readerId ? undefined : popOut}
             detail={selectedDetail}
-            isLoading={detailQuery.isLoading}
+            isLoading={Boolean(selectedMessageId) && detailQuery.isLoading}
             folders={folders}
             allTags={tagsQuery.data ?? []}
-            messageTags={messageTagsQuery.data ?? []}
+            messageTags={isCurrentDetail ? (messageTagsQuery.data ?? []) : []}
             quickActions={quickActionsQuery.data ?? []}
             highlightTerms={highlightTerms}
             threadMessages={threadQuery.data ?? []}
             threadMode={threadMode}
-            icsInvites={messageIcsQuery.data ?? []}
-            cryptoStatus={messageCryptoQuery.data ?? null}
+            threadExpanded={threadExpanded}
+            onToggleThreadExpanded={toggleThreadExpanded}
+            icsInvites={isCurrentDetail ? (messageIcsQuery.data ?? []) : []}
+            cryptoStatus={isCurrentDetail ? (messageCryptoQuery.data ?? null) : null}
             senderHistory={senderHistoryQuery.data ?? null}
             senderHistoryLoading={senderHistoryQuery.isLoading}
             showSenderHistory={showSenderHistory}

@@ -49,6 +49,8 @@ export interface ReadingPaneProps {
   highlightTerms: string[];
   threadMessages: MessageHeader[];
   threadMode: boolean;
+  threadExpanded: boolean;
+  onToggleThreadExpanded: () => void;
   icsInvites: ParsedIcsEvent[];
   cryptoStatus: MessageCryptoStatus | null;
   senderHistory: SenderHistoryReport | null;
@@ -90,12 +92,13 @@ export interface ReadingPaneProps {
 
 export function ReadingPane(props: ReadingPaneProps) {
   const {
-    detail, isLoading, allTags, messageTags, highlightTerms, threadMessages, threadMode, icsInvites,
+    detail, isLoading, allTags, messageTags, highlightTerms, threadMessages, threadMode,
+    threadExpanded, onToggleThreadExpanded, icsInvites,
     cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages, account,
     onToggleSenderHistory, onSelectMessage, onDownloadHistoryAttachment, onRespondIcsInvite,
     onAddTag, onRemoveTag, onOpenAttachment, onSaveAttachment, onAllowImagesForMessage, onAllowImagesForSender,
   } = props;
-  const [preferPlain, setPreferPlain] = useState(false);
+  const [preferPlainId, setPreferPlainId] = useState<string | null>(null);
   const [originalColorsId, setOriginalColorsId] = useState<string | null>(null);
   const [showTagMenu, setShowTagMenu] = useState(false);
   const [customTagInput, setCustomTagInput] = useState("");
@@ -103,6 +106,8 @@ export function ReadingPane(props: ReadingPaneProps) {
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [decryptError, setDecryptError] = useState<string | null>(null);
   const autoDecryptAttemptedIdRef = useRef<string | null>(null);
+  const articleRef = useRef<HTMLElement | null>(null);
+  const threadListRef = useRef<HTMLUListElement | null>(null);
 
   const messageId = detail?.header.id ?? null;
 
@@ -110,7 +115,16 @@ export function ReadingPane(props: ReadingPaneProps) {
     setDecryptedBody(null);
     setDecryptError(null);
     setIsDecrypting(false);
+    setShowTagMenu(false);
+    setCustomTagInput("");
+    articleRef.current?.scrollTo({ top: 0 });
   }, [messageId]);
+
+  useEffect(() => {
+    if (!threadExpanded || !messageId) return;
+    const active = threadListRef.current?.querySelector<HTMLElement>('[aria-current="true"]');
+    active?.scrollIntoView({ block: "nearest" });
+  }, [threadExpanded, messageId, threadMessages.length]);
 
   const handleDecrypt = useCallback(async () => {
     if (!messageId) return;
@@ -177,6 +191,7 @@ export function ReadingPane(props: ReadingPaneProps) {
   const decryptedPlain = decryptedBody?.text_plain ?? body?.text_plain_decrypted ?? body?.text_plain;
   const hasHtml = Boolean(decryptedHtml?.trim());
   const hasPlain = Boolean(decryptedPlain?.trim());
+  const preferPlain = preferPlainId === header.id;
   const showHtml = hasHtml && (!preferPlain || !hasPlain);
   const originalColors = originalColorsId === header.id;
 
@@ -187,24 +202,34 @@ export function ReadingPane(props: ReadingPaneProps) {
       <MessageToolbar key={header.id} {...props} detail={detail} showHtml={showHtml}
         originalColors={originalColors}
         toggleColors={() => setOriginalColorsId(originalColors ? null : header.id)}
-        toggleFormat={() => setPreferPlain(showHtml)}
+        toggleFormat={() => setPreferPlainId(showHtml ? header.id : null)}
         onDecrypt={handleDecrypt} />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <article key={header.id} className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
+        <article ref={articleRef} className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
         {threadMode && threadMessages.length > 1 && (
           <section aria-label="Цепочка писем" className="relative mb-3 rounded-lg border border-slate-800 bg-slate-900/60">
-            <details className="group" onToggle={event => {
-              if (!event.currentTarget.open) return;
-              const active = event.currentTarget.querySelector<HTMLElement>('[aria-current="true"]');
-              active?.scrollIntoView({block:"nearest"});
-            }}>
-              <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 pr-20 text-xs text-blue-200 hover:bg-slate-800/60">
-                <Layers size={15}/> Цепочка
-                <span className="text-slate-400">{position >= 0 ? `${position + 1} из ${threadMessages.length}` : threadMessages.length}</span>
-                <ChevronDown size={14} className="group-open:rotate-180"/>
-              </summary>
-              <ul className="max-h-48 space-y-0.5 overflow-y-auto border-t border-slate-800 p-1">
+            <button
+              type="button"
+              aria-expanded={threadExpanded}
+              onClick={onToggleThreadExpanded}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-2 pr-20 text-left text-xs text-blue-200 hover:bg-slate-800/60"
+            >
+              <Layers size={15} />
+              <span>Цепочка</span>
+              <span className="text-slate-400">
+                {position >= 0 ? `${position + 1} из ${threadMessages.length}` : threadMessages.length}
+              </span>
+              <ChevronDown
+                size={14}
+                className={`transition-transform ${threadExpanded ? "rotate-180" : ""}`}
+              />
+            </button>
+            {threadExpanded && (
+              <ul
+                ref={threadListRef}
+                className="max-h-48 space-y-0.5 overflow-y-auto border-t border-slate-800 p-1"
+              >
               {threadMessages.map((tm) => {
                 const isCurrent = tm.id === header.id;
                 return (
@@ -230,7 +255,7 @@ export function ReadingPane(props: ReadingPaneProps) {
                 );
               })}
               </ul>
-            </details>
+            )}
             {position >= 0 && <div className="absolute top-0 right-1 flex h-8 items-center">
               {[-1, 1].map(step => {
                 const neighbor = threadMessages[position + step];

@@ -863,3 +863,131 @@ test("ComposerPane intercepts paste via editorProps.handlePaste instead of top-l
   assert.equal(hasTopLevelOnPaste, false);
   assert.equal(hasHandlePaste, true);
 });
+
+import {
+  THREAD_EXPANDED_STORAGE_KEY,
+  THREAD_MODE_STORAGE_KEY,
+} from "../../store/useMailStore.ts";
+
+test("threadExpanded and threadMode persist in localStorage and survive message navigation", () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const memory = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        memory.delete(key);
+      },
+    },
+  });
+
+  try {
+    const store = useMailStore.getState();
+    store.setThreadExpanded(true);
+    store.setThreadMode(false);
+    assert.equal(useMailStore.getState().threadExpanded, true);
+    assert.equal(useMailStore.getState().threadMode, false);
+    assert.equal(memory.get(THREAD_EXPANDED_STORAGE_KEY), "true");
+    assert.equal(memory.get(THREAD_MODE_STORAGE_KEY), "false");
+
+    store.setSelectedMessage("msg-1");
+    store.setSelectedMessage("msg-2");
+    store.setSelectedMessageIds(["msg-1", "msg-2"], "msg-2");
+    store.clearSelectedMessages();
+    store.setActiveFolder("fld-2");
+    store.setActiveAccount("acc-2");
+    assert.equal(useMailStore.getState().threadExpanded, true);
+    assert.equal(useMailStore.getState().threadMode, false);
+
+    store.toggleThreadExpanded();
+    store.toggleThreadMode();
+    assert.equal(useMailStore.getState().threadExpanded, false);
+    assert.equal(useMailStore.getState().threadMode, true);
+    assert.equal(memory.get(THREAD_EXPANDED_STORAGE_KEY), "false");
+    assert.equal(memory.get(THREAD_MODE_STORAGE_KEY), "true");
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", prevDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  }
+});
+
+test("ReadingPane stays mounted across message navigation and uses controlled thread disclosure", () => {
+  const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const appPath = path.join(baseDir, "App.tsx");
+  const readingPanePath = path.join(baseDir, "components/ReadingPane.tsx");
+
+  const hasKeyAttr = (node: ts.JsxAttributes) =>
+    node.properties.some(
+      (prop) =>
+        ts.isJsxAttribute(prop) &&
+        ts.isIdentifier(prop.name) &&
+        prop.name.text === "key",
+    );
+
+  const appSf = ts.createSourceFile(appPath, readFileSync(appPath, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let foundReadingPane = false;
+  let readingPaneHasKey = false;
+  const walkApp = (node: ts.Node) => {
+    if (
+      ts.isJsxSelfClosingElement(node) &&
+      ts.isIdentifier(node.tagName) &&
+      node.tagName.text === "ReadingPane"
+    ) {
+      foundReadingPane = true;
+      readingPaneHasKey = hasKeyAttr(node.attributes);
+    }
+    ts.forEachChild(node, walkApp);
+  };
+  walkApp(appSf);
+  assert.equal(foundReadingPane, true);
+  assert.equal(readingPaneHasKey, false);
+
+  const paneSf = ts.createSourceFile(readingPanePath, readFileSync(readingPanePath, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let foundArticle = false;
+  let articleHasKey = false;
+  let hasDetailsElement = false;
+  let hasAriaExpandedThread = false;
+  const walkPane = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) && ts.isIdentifier(node.tagName)) {
+      if (node.tagName.text === "article") {
+        foundArticle = true;
+        articleHasKey = hasKeyAttr(node.attributes);
+      }
+      if (node.tagName.text === "details") {
+        hasDetailsElement = true;
+      }
+      if (node.tagName.text === "button") {
+        const expandedAttr = node.attributes.properties.find(
+          (prop) =>
+            ts.isJsxAttribute(prop) &&
+            ts.isIdentifier(prop.name) &&
+            prop.name.text === "aria-expanded",
+        );
+        if (
+          expandedAttr &&
+          ts.isJsxAttribute(expandedAttr) &&
+          expandedAttr.initializer &&
+          ts.isJsxExpression(expandedAttr.initializer) &&
+          expandedAttr.initializer.expression &&
+          ts.isIdentifier(expandedAttr.initializer.expression) &&
+          expandedAttr.initializer.expression.text === "threadExpanded"
+        ) {
+          hasAriaExpandedThread = true;
+        }
+      }
+    }
+    ts.forEachChild(node, walkPane);
+  };
+  walkPane(paneSf);
+  assert.equal(foundArticle, true);
+  assert.equal(articleHasKey, false);
+  assert.equal(hasDetailsElement, false);
+  assert.equal(hasAriaExpandedThread, true);
+});
