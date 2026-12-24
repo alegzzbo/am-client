@@ -53,6 +53,7 @@ pub struct NotificationSettings {
     pub messages_per_folder: usize,
     pub download_all: bool,
     pub undo_send_seconds: u16,
+    pub paste_plain_text: bool,
     pub scope_id: String,
     pub enabled: bool,
     pub sound_enabled: bool,
@@ -75,6 +76,7 @@ impl Default for NotificationSettings {
             messages_per_folder: crate::core::sync::DEFAULT_MAX_MESSAGES_PER_SYNC,
             download_all: false,
             undo_send_seconds: 7,
+            paste_plain_text: false,
             enabled: true,
             sound_enabled: true,
             sound_file: None,
@@ -124,6 +126,7 @@ fn map_settings(row: &Row<'_>) -> rusqlite::Result<NotificationSettings> {
         sound_file: row.get(10)?,
         download_all: row.get(11)?,
         undo_send_seconds: row.get(12)?,
+        paste_plain_text: row.get::<_, i64>(13)? != 0,
         quiet_hours_enabled: row.get::<_, i64>(3)? != 0,
         quiet_start_minute: u16::try_from(start_i64.clamp(0, 1439)).unwrap_or(1380),
         quiet_end_minute: u16::try_from(end_i64.clamp(0, 1439)).unwrap_or(420),
@@ -153,7 +156,7 @@ fn fetch_scope(conn: &Connection, scope_id: &str) -> CoreResult<Option<Notificat
         .query_row(
             "SELECT scope_id, enabled, sound_enabled, quiet_hours_enabled,
                     quiet_start_minute, quiet_end_minute, scope_filter, storm_threshold,
-                    sync_interval_minutes, messages_per_folder, sound_file, download_all, undo_send_seconds
+                    sync_interval_minutes, messages_per_folder, sound_file, download_all, undo_send_seconds, paste_plain_text
              FROM notification_settings
              WHERE scope_id = ?1",
             params![scope_id],
@@ -194,8 +197,8 @@ pub fn save_notification_settings(
         "INSERT INTO notification_settings (
             scope_id, enabled, sound_enabled, quiet_hours_enabled,
             quiet_start_minute, quiet_end_minute, scope_filter, storm_threshold, updated_at,
-            sync_interval_minutes, messages_per_folder, sound_file, download_all, undo_send_seconds
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            sync_interval_minutes, messages_per_folder, sound_file, download_all, undo_send_seconds, paste_plain_text
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(scope_id) DO UPDATE SET
             sync_interval_minutes = excluded.sync_interval_minutes,
             messages_per_folder = excluded.messages_per_folder,
@@ -204,6 +207,7 @@ pub fn save_notification_settings(
             sound_file = excluded.sound_file,
             download_all = excluded.download_all,
             undo_send_seconds = excluded.undo_send_seconds,
+            paste_plain_text = excluded.paste_plain_text,
             quiet_hours_enabled = excluded.quiet_hours_enabled,
             quiet_start_minute = excluded.quiet_start_minute,
             quiet_end_minute = excluded.quiet_end_minute,
@@ -225,6 +229,7 @@ pub fn save_notification_settings(
             settings.sound_file,
             settings.download_all,
             settings.undo_send_seconds,
+            i64::from(settings.paste_plain_text),
         ],
     )?;
 
@@ -506,6 +511,7 @@ mod tests {
                 messages_per_folder: 1500,
                 download_all: true,
                 undo_send_seconds: 0,
+                paste_plain_text: true,
             };
             save_notification_settings(tx, &custom_global)?;
 
@@ -516,6 +522,7 @@ mod tests {
             assert_eq!(loaded.messages_per_folder, 1500);
             assert!(loaded.download_all);
             assert_eq!(loaded.undo_send_seconds, 0);
+            assert!(loaded.paste_plain_text);
             assert_eq!(loaded.sound_file.as_deref(), Some("mail.wav"));
             let mut invalid = loaded.clone();
             invalid.messages_per_folder = 0;

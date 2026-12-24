@@ -110,6 +110,8 @@ pub struct RemoteFolder {
     pub folder_type: FolderType,
     pub delimiter: Option<String>,
     pub selectable: bool,
+    #[serde(default)]
+    pub has_special_use: bool,
 }
 
 /// Selected IMAP mailbox state returned by `SELECT`.
@@ -510,6 +512,7 @@ impl ImapClient for AsyncImapClient {
                 .iter()
                 .any(|attr| matches!(attr, NameAttribute::NoSelect));
             let folder_type = classify_folder(item.attributes(), &remote_name);
+            let has_special_use = has_special_use_attribute(item.attributes());
             let name = display_folder_name(&remote_name, delimiter.as_deref());
             folders.push(RemoteFolder {
                 name,
@@ -517,6 +520,7 @@ impl ImapClient for AsyncImapClient {
                 folder_type,
                 delimiter,
                 selectable,
+                has_special_use,
             });
         }
         Ok(folders)
@@ -751,8 +755,9 @@ impl ImapClient for AsyncImapClient {
         flags: Option<&str>,
         raw_rfc822: &[u8],
     ) -> CoreResult<()> {
+        let normalized = ensure_crlf(raw_rfc822);
         self.session_mut()?
-            .append(remote_name, flags, None, raw_rfc822)
+            .append(remote_name, flags, None, normalized.as_ref())
             .await
             .map_err(|err| CoreError::Imap(format!("IMAP APPEND {remote_name} failed: {err}")))
     }
@@ -799,6 +804,65 @@ fn build_tls_connector() -> CoreResult<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(tls_config)))
 }
 
+/// Returns `true` when the server advertises an RFC 6154 special-use attribute.
+pub fn has_special_use_attribute(attrs: &[NameAttribute<'_>]) -> bool {
+    attrs.iter().any(|attr| {
+        matches!(
+            attr,
+            NameAttribute::Sent | NameAttribute::Drafts | NameAttribute::Trash | NameAttribute::Junk
+        )
+    })
+}
+
+pub(crate) fn is_sent_leaf_name(leaf_lower: &str) -> bool {
+    sent_leaf_priority(leaf_lower) > 0
+}
+
+pub(crate) fn sent_leaf_priority(leaf_lower: &str) -> u8 {
+    match leaf_lower {
+        "отправленные"
+        | "отправленные элементы"
+        | "отправленная почта"
+        | "отправленные сообщения" => 3,
+        "sent items" | "sent mail" | "sent messages" => 2,
+        "sent" => 1,
+        _ => 0,
+    }
+}
+
+pub(crate) fn split_decoded_mailbox_path(remote_name: &str) -> (Option<String>, String) {
+    let decoded = decode_mailbox_name(remote_name);
+    match decoded.rsplit_once(['/', '.', '\\']) {
+        Some((parent, leaf)) => {
+            let parent = parent.trim();
+            let parent_opt = (!parent.is_empty()).then(|| parent.to_owned());
+            (parent_opt, leaf.trim().to_owned())
+        }
+        None => (None, decoded.trim().to_owned()),
+    }
+}
+
+pub(crate) fn ensure_crlf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut needs_fix = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && (idx == 0 || bytes[idx - 1] != b'\r') {
+            needs_fix = true;
+            break;
+        }
+    }
+    if !needs_fix {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && (idx == 0 || bytes[idx - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Classifies an IMAP mailbox into [`FolderType`] using RFC 6154 attributes and name heuristics.
 pub fn classify_folder(attrs: &[NameAttribute<'_>], remote_name: &str) -> FolderType {
     for attr in attrs {
@@ -812,18 +876,22 @@ pub fn classify_folder(attrs: &[NameAttribute<'_>], remote_name: &str) -> Folder
     }
 
     let raw_leaf = remote_name
-        .rsplit(['/', '.'])
+        .rsplit(['/', '.', '\\'])
         .next()
         .unwrap_or(remote_name);
     let leaf = decode_mailbox_name(raw_leaf)
         .trim()
         .to_lowercase();
 
+    if is_sent_leaf_name(&leaf) {
+        return FolderType::Sent;
+    }
+
     match leaf.as_str() {
         "inbox" | "входящие" => FolderType::Inbox,
-        "sent" | "sent items" | "sent mail" | "отправленные" => FolderType::Sent,
         "drafts" | "draft" | "черновики" => FolderType::Drafts,
-        "trash" | "deleted" | "deleted items" | "bin" | "корзина" => FolderType::Trash,
+        "trash" | "deleted" | "deleted items" | "bin" | "корзина"
+        | "удаленные" | "удалённые" | "удаленные элементы" => FolderType::Trash,
         "spam" | "junk" | "junk e-mail" | "junk email" | "спам" | "нежелательная почта" => FolderType::Spam,
         _ => FolderType::Custom,
     }

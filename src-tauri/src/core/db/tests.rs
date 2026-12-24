@@ -173,7 +173,7 @@ fn migrations_are_idempotent_and_persist_on_disk() {
 
     let db = Database::open(&db_path).expect("open file db");
     db.with_conn(|conn| {
-        assert_eq!(current_schema_version(conn)?, 20);
+        assert_eq!(current_schema_version(conn)?, 21);
         for table in [
             "accounts",
             "folders",
@@ -230,11 +230,11 @@ fn migrations_are_idempotent_and_persist_on_disk() {
     let db2 = Database::open(&db_path).expect("reopen file db");
     let mut conn = rusqlite::Connection::open(&db_path).expect("raw open");
     run_migrations(&mut conn).expect("idempotent rerun");
-    assert_eq!(current_schema_version(&conn).expect("version"), 20);
+    assert_eq!(current_schema_version(&conn).expect("version"), 21);
 
     db2.with_conn(|c| {
         let count: i64 = c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
-        assert_eq!(count, 20);
+        assert_eq!(count, 21);
         Ok(())
     })
     .expect("migrations count");

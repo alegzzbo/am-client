@@ -72,6 +72,7 @@ impl ImapClient for StubImap {
             folder_type: FolderType::Inbox,
             delimiter: Some("/".to_owned()),
             selectable: true,
+            has_special_use: false,
         }])
     }
 

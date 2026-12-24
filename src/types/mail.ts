@@ -851,6 +851,7 @@ export type NotificationScopeFilter =
 export interface NotificationSettings {
   download_all?: boolean;
   undo_send_seconds?: number;
+  paste_plain_text?: boolean;
   sync_interval_minutes: number;
   messages_per_folder: number;
   scope_id: string;

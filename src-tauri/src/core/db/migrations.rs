@@ -462,6 +462,27 @@ ALTER TABLE accounts ADD COLUMN auto_decrypt INTEGER NOT NULL DEFAULT 1 CHECK (a
 ALTER TABLE accounts ADD COLUMN auto_verify INTEGER NOT NULL DEFAULT 1 CHECK (auto_verify IN (0, 1));
 "#,
     },
+    Migration {
+        version: 21,
+        name: "paste_mode_and_sent_special_use",
+        sql: r#"
+ALTER TABLE notification_settings ADD COLUMN paste_plain_text INTEGER NOT NULL DEFAULT 0 CHECK(paste_plain_text IN (0, 1));
+ALTER TABLE folders ADD COLUMN is_special_use INTEGER NOT NULL DEFAULT 0 CHECK(is_special_use IN (0, 1));
+UPDATE folders
+SET folder_type = 'sent'
+WHERE folder_type = 'custom'
+  AND name IN (
+    'Отправленные', 'отправленные',
+    'Отправленные элементы', 'отправленные элементы',
+    'Отправленная почта', 'отправленная почта',
+    'Отправленные сообщения', 'отправленные сообщения',
+    'Sent', 'sent',
+    'Sent Items', 'sent items',
+    'Sent Mail', 'sent mail',
+    'Sent Messages', 'sent messages'
+  );
+"#,
+    },
 ];
 
 /// Applies any pending schema migrations inside exclusive transactions.

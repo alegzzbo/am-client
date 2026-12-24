@@ -127,6 +127,7 @@ export function NotificationSettingsModal({
   const [limit, setLimit] = useState("500");
   const [downloadAll, setDownloadAll] = useState(false);
   const [undoSeconds, setUndoSeconds] = useState("7");
+  const [pastePlainText, setPastePlainText] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [soundFile, setSoundFile] = useState<string | null>(null);
   const [soundBusy, setSoundBusy] = useState(false);
@@ -160,6 +161,7 @@ export function NotificationSettingsModal({
       setLimit(String(current.messages_per_folder));
       setDownloadAll(current.download_all ?? false);
       setUndoSeconds(String(current.undo_send_seconds ?? 7));
+      setPastePlainText(current.paste_plain_text ?? false);
       setSoundEnabled(current.sound_enabled);
       setSoundFile(current.sound_file ?? null);
       setQuietEnabled(current.quiet_hours_enabled);
@@ -202,6 +204,7 @@ export function NotificationSettingsModal({
         messages_per_folder: downloadAll ? settings?.messages_per_folder ?? 500 : Number(limit),
         download_all: downloadAll,
         undo_send_seconds: Number(undoSeconds),
+        paste_plain_text: pastePlainText,
         scope_id: settings?.scope_id ?? "global",
         enabled,
         sound_enabled: soundEnabled,
@@ -316,6 +319,18 @@ export function NotificationSettingsModal({
               className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5" />
           </label>
           <p className="text-slate-400">От 0 до 60 секунд. При 0 письмо сразу передаётся на отправку.</p>
+          <label className="flex flex-col gap-1 text-slate-200">
+            Вставка текста из буфера (Ctrl+V)
+            <select
+              id="paste-format"
+              value={pastePlainText ? "plain" : "formatted"}
+              onChange={(e) => setPastePlainText(e.target.value === "plain")}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100"
+            >
+              <option value="formatted">С сохранением форматирования</option>
+              <option value="plain">Только текст (без форматирования)</option>
+            </select>
+          </label>
         </fieldset>
         </section>
         <section hidden={section !== "alerts"} data-section="alerts" className="space-y-3">

@@ -1,6 +1,6 @@
 [package]
 name = "am-client"
-version = "0.1.16"
+version = "0.1.17"
 description = "Desktop email client powered by Tauri v2, React, TypeScript, and SQLite FTS5"
 authors = ["AM Client Contributors"]
 edition = "2021"

@@ -509,7 +509,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const notificationSettingsQuery = useQuery({
     queryKey: ["notificationSettings", "global"],
     queryFn: () => mailApi.getNotificationSettings("global"),
-    enabled: tauriReady && notificationsModalOpen,
+    enabled: tauriReady,
   });
 
   const savedSearchesQuery = useQuery({
@@ -2036,6 +2036,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               signatures={activeSignatures}
               contactSuggestions={contactSuggestionsQuery.data ?? []}
               isSending={sendEmailMut.isPending}
+              pastePlainText={notificationSettingsQuery.data?.paste_plain_text ?? false}
               onUpdateDraft={updateComposer}
               onSaveDraft={handleSaveDraft}
               onSend={async (req) => {

@@ -5,7 +5,10 @@ use tracing::{debug, warn};
 
 use crate::core::crypto::{CryptoProviderExt, inspect_and_unprotect};
 use crate::core::db::Database;
-use crate::core::db::folders::{get_folder, recalculate_unread_count, update_folder_sync_state, upsert_folder};
+use crate::core::db::folders::{
+    get_folder, recalculate_unread_count, set_folder_special_use, update_folder_sync_state,
+    upsert_folder,
+};
 use crate::core::db::messages::{get_message_header, save_message_full};
 use crate::core::db::models::{Folder, NewAttachment, NewFolder};
 use crate::core::db::now_unix_secs;
@@ -83,6 +86,7 @@ pub async fn sync_folders<I: ImapClient + ?Sized>(
                 },
             )?;
             // LIST carries no unread count. Restore it even if no new UIDs are fetched.
+            set_folder_special_use(tx, &folder.id, rf.has_special_use)?;
             folder.unread_count = recalculate_unread_count(tx, &folder.id)?;
             saved.push(folder);
         }

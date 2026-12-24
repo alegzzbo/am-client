@@ -40,8 +40,9 @@ use crate::core::db::contacts::{
 };
 use crate::core::db::folders::{
     get_folder as db_get_folder, list_folders as db_list_folders,
-    reorder_folders as db_reorder_folders, set_folder_favorite as db_set_folder_favorite,
-    total_unread_count as db_total_unread_count, upsert_folder as db_upsert_folder,
+    reorder_folders as db_reorder_folders, resolve_sent_folder_remote as db_resolve_sent_folder_remote,
+    set_folder_favorite as db_set_folder_favorite, total_unread_count as db_total_unread_count,
+    upsert_folder as db_upsert_folder,
 };
 use crate::core::db::insights::{
     AllAttachmentItem, AllAttachmentsFilter, SenderHistoryReport,
@@ -1379,23 +1380,7 @@ impl MailService {
             .with_conn_async(move |conn| {
                 // Ensure account exists.
                 let _ = db_get_account(conn, &acc_id)?;
-                let folders = db_list_folders(conn, &acc_id)?;
-                // 1) Prefer a folder classified as Sent by IMAP attributes/name heuristics.
-                if let Some(f) = folders.iter().find(|f| f.folder_type == FolderType::Sent) {
-                    return Ok(Some(f.remote_name.clone()));
-                }
-                // 2) Fallback: match common Sent folder names (case-insensitive).
-                const SENT_NAMES: &[&str] = &[
-                    "sent", "sent items", "sent mail",
-                    "отправленные", "отправленная почта",
-                ];
-                if let Some(f) = folders.iter().find(|f| {
-                    SENT_NAMES.contains(&f.name.to_ascii_lowercase().as_str())
-                        || SENT_NAMES.contains(&f.remote_name.to_ascii_lowercase().as_str())
-                }) {
-                    return Ok(Some(f.remote_name.clone()));
-                }
-                Ok(None)
+                db_resolve_sent_folder_remote(conn, &acc_id)
             })
             .await?;
 
@@ -2026,14 +2011,82 @@ impl MailService {
             BackoffConfig::default(),
         )
         .await;
-        if let Err(err) = &report {
-            self.emit_sync_failure(&account.id, err, sink);
-        } else {
-            let _ = imap.logout().await;
+        match &report {
+            Err(err) => self.emit_sync_failure(&account.id, err, sink),
+            Ok(q) => {
+                if q.completed > 0 {
+                    self.refresh_sent_folders_after_queue(&account.id, &mut imap, sink)
+                        .await;
+                }
+                let _ = imap.logout().await;
+            }
         }
         smtp.shutdown().await;
         self.emit_queue_status(&account.id, sink).await;
         report
+    }
+
+    async fn refresh_sent_folders_after_queue<I: ImapClient + ?Sized>(
+        &self,
+        account_id: &str,
+        imap: &mut I,
+        sink: &dyn SyncEventSink,
+    ) {
+        let acc_id = account_id.to_owned();
+        let mut folders = match self
+            .db
+            .with_conn_async(move |conn| db_list_folders(conn, &acc_id))
+            .await
+        {
+            Ok(list) => list,
+            Err(_) => return,
+        };
+        if !folders.iter().any(|f| f.folder_type == FolderType::Sent)
+            && sync_folders(&self.db, account_id, imap).await.is_ok()
+        {
+            let acc_id = account_id.to_owned();
+            if let Ok(refreshed) = self
+                .db
+                .with_conn_async(move |conn| db_list_folders(conn, &acc_id))
+                .await
+            {
+                folders = refreshed;
+            }
+        }
+        for sent_folder in folders.into_iter().filter(|f| f.folder_type == FolderType::Sent) {
+            let res = sync_folder_messages_cached(
+                &self.db,
+                account_id,
+                &sent_folder.id,
+                imap,
+                self.crypto_engine.clone(),
+                50,
+                SyncFolderMessagesOptions {
+                    cache: Some(&self.attachments_dir),
+                    progress: None,
+                },
+            )
+            .await;
+            match res {
+                Ok(rep) if rep.fetched_messages > 0 => {
+                    sink.emit_new_messages(NewMessagesEvent {
+                        account_id: account_id.to_owned(),
+                        folder_id: sent_folder.id,
+                        folder_name: sent_folder.name,
+                        count: rep.fetched_messages,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        account_id = %account_id,
+                        folder = %sent_folder.remote_name,
+                        error = %err,
+                        "post-send Sent folder sync skipped"
+                    );
+                }
+            }
+        }
     }
 
     /// Orchestrates queue drain, folder/message sync, snooze wakeups, and push events using

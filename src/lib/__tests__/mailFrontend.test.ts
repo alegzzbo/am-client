@@ -782,3 +782,84 @@ test("React components call all hooks unconditionally before any early return", 
 
   assert.deepEqual(violations, []);
 });
+
+import { Schema } from "@tiptap/pm/model";
+import { EditorState } from "@tiptap/pm/state";
+import { plainTextToSlice } from "../pastePlainText.ts";
+
+test("plainTextToSlice normalizes line breaks, escapes HTML, and inserts once without splitting single-line text", () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "block+" },
+      paragraph: { content: "inline*", group: "block", toDOM: () => ["p", 0] },
+      hardBreak: { inline: true, group: "inline", selectable: false, toDOM: () => ["br"] },
+      text: { group: "inline" },
+    },
+  });
+
+  const singleDoc = schema.node("doc", null, [
+    schema.node("paragraph", null, [schema.text("Привет, ")]),
+  ]);
+  const singleState = EditorState.create({ schema, doc: singleDoc });
+  const endPos = singleDoc.content.size - 1;
+  const singleSlice = plainTextToSlice("<b>мир</b> & друзья", schema);
+  const afterSingle = singleState.apply(singleState.tr.replaceRange(endPos, endPos, singleSlice));
+  assert.equal(afterSingle.doc.childCount, 1);
+  assert.equal(afterSingle.doc.firstChild?.textContent, "Привет, <b>мир</b> & друзья");
+
+  const multiState = EditorState.create({
+    schema,
+    doc: schema.node("doc", null, [schema.node("paragraph")]),
+  });
+  const multiSlice = plainTextToSlice("Строка 1\r\nСтрока 2\r\n\r\nАбзац 2\nСтрока 3", schema);
+  const afterMulti = multiState.apply(multiState.tr.replaceRange(1, 1, multiSlice));
+  assert.equal(afterMulti.doc.childCount, 2);
+  assert.equal(afterMulti.doc.child(0).childCount, 3);
+  assert.equal(afterMulti.doc.child(0).child(0).text, "Строка 1");
+  assert.equal(afterMulti.doc.child(0).child(1).type.name, "hardBreak");
+  assert.equal(afterMulti.doc.child(0).child(2).text, "Строка 2");
+  assert.equal(afterMulti.doc.child(1).childCount, 3);
+  assert.equal(afterMulti.doc.child(1).child(0).text, "Абзац 2");
+  assert.equal(afterMulti.doc.child(1).child(1).type.name, "hardBreak");
+  assert.equal(afterMulti.doc.child(1).child(2).text, "Строка 3");
+});
+
+test("ComposerPane intercepts paste via editorProps.handlePaste instead of top-level onPaste", () => {
+  const composerPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../components/ComposerPane.tsx",
+  );
+  const source = readFileSync(composerPath, "utf8");
+  const sf = ts.createSourceFile(composerPath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let hasHandlePaste = false;
+  let hasTopLevelOnPaste = false;
+
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "useEditor" &&
+      node.arguments.length > 0 &&
+      ts.isObjectLiteralExpression(node.arguments[0])
+    ) {
+      for (const prop of node.arguments[0].properties) {
+        if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
+          if (prop.name.text === "onPaste") hasTopLevelOnPaste = true;
+          if (prop.name.text === "editorProps" && ts.isObjectLiteralExpression(prop.initializer)) {
+            hasHandlePaste = prop.initializer.properties.some(
+              (ep) =>
+                (ts.isPropertyAssignment(ep) || ts.isMethodDeclaration(ep)) &&
+                ts.isIdentifier(ep.name) &&
+                ep.name.text === "handlePaste",
+            );
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  assert.equal(hasTopLevelOnPaste, false);
+  assert.equal(hasHandlePaste, true);
+});

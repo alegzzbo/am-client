@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { EditorContent, Node as TiptapNode, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
+import { plainTextToSlice } from "../lib/pastePlainText";
 import { formatCommandError } from "../lib/tauriApi";
 import { senderAddress } from "../lib/mailboxView";
 import {
@@ -62,6 +63,7 @@ interface ComposerPaneProps {
   signatures: Signature[];
   contactSuggestions: ContactSuggestion[];
   isSending: boolean;
+  pastePlainText?: boolean;
   onUpdateDraft: (patch: Partial<ComposerDraft>) => void;
   onSaveDraft: (req: SaveDraftRequest) => Promise<string | null>;
   onSend: (req: SendEmailRequest) => Promise<void>;
@@ -88,6 +90,7 @@ export function ComposerPane({
   signatures,
   contactSuggestions,
   isSending: queued,
+  pastePlainText = false,
   onUpdateDraft,
   onSaveDraft,
   onSend,
@@ -115,6 +118,8 @@ export function ComposerPane({
   const [showRecipientCertPicker, setShowRecipientCertPicker] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pastePlainTextRef = useRef(pastePlainText);
+  pastePlainTextRef.current = pastePlainText;
 
   const editor = useEditor({
     // Create only after React commits the lazy pane. A suspended render can be discarded.
@@ -125,16 +130,24 @@ export function ComposerPane({
     onUpdate: ({ editor: instance }) => {
       onUpdateDraft({ html: instance.getHTML() });
     },
-    // Paste plain text only (strip formatting) on Ctrl+V / Cmd+V
-    onPaste: (event: ClipboardEvent) => {
-      if (!editor || editor.isDestroyed) return false;
-      const clipboardData = event.clipboardData;
-      if (!clipboardData) return false;
-      const text = clipboardData.getData("text/plain");
-      if (text) {
-        editor.commands.insertContent(text.replace(/\n/g, "<p></p>"));
-      }
-      return false;
+    editorProps: {
+      handlePaste: (view, event) => {
+        if (!pastePlainTextRef.current) {
+          return false;
+        }
+        const clipboardData = event.clipboardData;
+        if (!clipboardData) {
+          return false;
+        }
+        const text = clipboardData.getData("text/plain");
+        if (!text) {
+          return false;
+        }
+        event.preventDefault();
+        const slice = plainTextToSlice(text, view.state.schema);
+        view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());
+        return true;
+      },
     },
   });
 

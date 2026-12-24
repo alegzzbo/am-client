@@ -8,7 +8,9 @@ use tokio::net::TcpListener;
 
 use crate::core::db::Database;
 use crate::core::db::accounts::create_account;
-use crate::core::db::folders::{get_folder, list_folders};
+use crate::core::db::folders::{
+    SentFolderCandidate, get_folder, list_folders, rank_sent_candidates, resolve_sent_folder_remote,
+};
 use crate::core::db::messages::{get_message_detail, get_message_header, list_messages, upsert_message};
 use crate::core::db::models::{
     AuthType, FolderType, MessageListFilter, NewAccount, NewSyncQueueItem, SearchFilter,
@@ -19,7 +21,7 @@ use crate::core::db::sync_queue::{enqueue_sync_action, get_sync_item};
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::imap::{
     AsyncImapClient, ImapClient, ImapConfig, ImapSecurity, MailboxState, RemoteFolder,
-    RemoteMessage, classify_folder, format_uid_set,
+    RemoteMessage, classify_folder, ensure_crlf, format_uid_set,
 };
 use crate::core::mime::parse_eml;
 use lettre::Message as LettreMessage;
@@ -374,7 +376,25 @@ fn imap_helpers_smtp_builder_and_backoff_math() {
     assert_eq!(classify_folder(&[], "Корзина"), FolderType::Trash);
     assert_eq!(classify_folder(&[], "INBOX/&BBoEPgRABDcEOAQ9BDA-"), FolderType::Trash);
     assert_eq!(classify_folder(&[], "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"), FolderType::Sent);
+    assert_eq!(classify_folder(&[], "Отправленные элементы"), FolderType::Sent);
+    assert_eq!(classify_folder(&[], "Отправленная почта"), FolderType::Sent);
+    assert_eq!(classify_folder(&[], "Sent Messages"), FolderType::Sent);
+    assert_eq!(
+        classify_folder(&[], "INBOX\\Отправленные элементы"),
+        FolderType::Sent
+    );
     assert_eq!(classify_folder(&[], "Work/2026"), FolderType::Custom);
+
+    let already_crlf = b"From: a@b.ru\r\nSubject: Hi\r\n\r\nBody\r\n";
+    assert!(matches!(
+        ensure_crlf(already_crlf),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    let bare_lf = b"From: a@b.ru\nSubject: Hi\r\n\nBody\n";
+    assert_eq!(
+        ensure_crlf(bare_lf).as_ref(),
+        b"From: a@b.ru\r\nSubject: Hi\r\n\r\nBody\r\n"
+    );
 
     let backoff = BackoffConfig {
         base_delay_secs: 5,
@@ -433,6 +453,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
                 folder_type: FolderType::Inbox,
                 delimiter: Some("/".to_owned()),
                 selectable: true,
+                has_special_use: false,
             },
             RemoteFolder {
                 name: "[Gmail]".to_owned(),
@@ -440,6 +461,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
                 folder_type: FolderType::Custom,
                 delimiter: Some("/".to_owned()),
                 selectable: false, // Must be skipped.
+                has_special_use: false,
             },
             RemoteFolder {
                 name: "Sent".to_owned(),
@@ -447,6 +469,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
                 folder_type: FolderType::Sent,
                 delimiter: Some("/".to_owned()),
                 selectable: true,
+                has_special_use: false,
             },
         ],
         ..Default::default()
@@ -697,6 +720,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
             folder_type: FolderType::Drafts,
             delimiter: None,
             selectable: true,
+            has_special_use: false,
         }],
         ..Default::default()
     };
@@ -1566,4 +1590,169 @@ fn spawn_background_workers_on_works_from_non_tokio_thread() {
         BackgroundWorkerConfig::default(),
     );
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn sent_folder_ranking_and_live_queue_resolution_prefer_outlook_sent() {
+    use crate::core::db::folders::{set_folder_special_use, upsert_folder};
+    use crate::core::db::models::NewFolder;
+
+    let ranked = rank_sent_candidates(vec![
+        SentFolderCandidate {
+            remote_name: "Archive/Sent".to_owned(),
+            is_special_use: true,
+            msg_count: 50,
+            last_synced_uid: 100,
+            is_primary_scope: false,
+            name_tier: 1,
+        },
+        SentFolderCandidate {
+            remote_name: "Sent".to_owned(),
+            is_special_use: true,
+            msg_count: 0,
+            last_synced_uid: 0,
+            is_primary_scope: true,
+            name_tier: 1,
+        },
+        SentFolderCandidate {
+            remote_name: "Отправленные элементы".to_owned(),
+            is_special_use: false,
+            msg_count: 5,
+            last_synced_uid: 5,
+            is_primary_scope: true,
+            name_tier: 3,
+        },
+    ]);
+    assert_eq!(ranked[0], "Отправленные элементы");
+    assert_eq!(ranked[1], "Sent");
+    assert_eq!(ranked[2], "Archive/Sent");
+
+    let db = Database::open_in_memory().expect("in-memory db");
+    let account_id = create_test_account(&db, "outlook@company.ru");
+
+    db.with_tx(|tx| {
+        let sent_ascii = upsert_folder(
+            tx,
+            &NewFolder {
+                id: None,
+                account_id: account_id.clone(),
+                name: "Sent".to_owned(),
+                remote_name: "Sent".to_owned(),
+                folder_type: FolderType::Sent,
+                unread_count: 0,
+                uid_validity: None,
+                last_synced_uid: 0,
+            },
+        )?;
+        set_folder_special_use(tx, &sent_ascii.id, false)?;
+        let _outlook_sent = upsert_folder(
+            tx,
+            &NewFolder {
+                id: None,
+                account_id: account_id.clone(),
+                name: "Отправленные".to_owned(),
+                remote_name: "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-".to_owned(),
+                folder_type: FolderType::Sent,
+                unread_count: 0,
+                uid_validity: None,
+                last_synced_uid: 0,
+            },
+        )?;
+        let _archive_sent = upsert_folder(
+            tx,
+            &NewFolder {
+                id: None,
+                account_id: account_id.clone(),
+                name: "Sent".to_owned(),
+                remote_name: "Archive/Sent".to_owned(),
+                folder_type: FolderType::Sent,
+                unread_count: 0,
+                uid_validity: None,
+                last_synced_uid: 100,
+            },
+        )?;
+        let resolved = resolve_sent_folder_remote(tx, &account_id)?;
+        assert_eq!(
+            resolved.as_deref(),
+            Some("&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-")
+        );
+        Ok(())
+    })
+    .expect("resolve sent folder from sqlite");
+
+    let send_without_hint = SyncAction::SendEmail(Box::new(SendEmailPayload {
+        email: OutgoingEmail {
+            from: "outlook@company.ru".to_owned(),
+            to: vec!["peer@company.ru".to_owned()],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            in_reply_to: None,
+            references: None,
+            subject: "Проверка Отправленных".to_owned(),
+            text_plain: Some("Тест".to_owned()),
+            text_html: None,
+            attachments: vec![],
+            read_receipt_to: None,
+        },
+        draft_message_id: None,
+        sent_folder_remote: None,
+        protection: None,
+    }));
+    enqueue_action(&db, &account_id, &send_without_hint, None)
+        .await
+        .expect("enqueue send without hint");
+
+    let mut mock_imap = MockImapClient {
+        folders: vec![
+            RemoteFolder {
+                name: "Sent".to_owned(),
+                remote_name: "Sent".to_owned(),
+                folder_type: FolderType::Sent,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+            RemoteFolder {
+                name: "Отправленные".to_owned(),
+                remote_name: "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-".to_owned(),
+                folder_type: FolderType::Sent,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+            RemoteFolder {
+                name: "Sent".to_owned(),
+                remote_name: "Archive/Sent".to_owned(),
+                folder_type: FolderType::Sent,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let mock_smtp = MockSmtpClient::default();
+
+    let report = process_account_queue_once(
+        &db,
+        &account_id,
+        &mut mock_imap,
+        &mock_smtp,
+        None,
+        QueueProcessOptions {
+            now_ts: 1000,
+            batch_size: 10,
+        },
+        BackoffConfig::default(),
+    )
+    .await
+    .expect("process queue");
+    assert_eq!(report.completed, 1);
+    assert_eq!(mock_smtp.sent_count(), 1);
+    assert_eq!(mock_imap.appends.len(), 1);
+    assert_eq!(
+        mock_imap.appends[0].0,
+        "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"
+    );
 }
