@@ -1573,7 +1573,7 @@ impl MailService {
 
         if !permanent {
             if let Some(trash) = trash_folder {
-                if trash.id != source_folder.id {
+                if source_folder.folder_type != FolderType::Trash && trash.id != source_folder.id {
                     self.move_message(&current.id, &trash.id, sink).await?;
                     return Ok(DeleteMessageResult {
                         message_id: current.id,

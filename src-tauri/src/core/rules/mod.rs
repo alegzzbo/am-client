@@ -711,7 +711,7 @@ fn apply_single_action(
                 .into_iter()
                 .find(|f| f.folder_type == FolderType::Trash)
             {
-                if trash.id != header.folder_id {
+                if current_folder.folder_type != FolderType::Trash && trash.id != header.folder_id {
                     move_message_to_folder(conn, message_id, &trash.id, None)?;
                     if let Some(uid) = header.remote_uid.and_then(|u| u32::try_from(u).ok()) {
                         enqueue_rule_sync(

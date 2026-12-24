@@ -116,11 +116,32 @@ test("sender mailbox and grouped server folders", () => {
   assert.equal(senderAddress("a@example.org", "Иван"), "Иван <a@example.org>");
   const folder = { id:"s", account_id:"a", name:"Отправленные", remote_name:"Sent", folder_type:"sent" as const,
     unread_count:1, uid_validity:1, last_synced_uid:3 };
-  const views = mailboxViews([folder, {...folder,id:"s2",name:"Отправленные (2)",remote_name:"Отправленные"},
-    {...folder,id:"s3",name:"Отправленные · Архив",remote_name:"Archive/Sent"}]);
-  assert.equal(views.length, 2);
+  const views = mailboxViews([
+    folder,
+    {...folder, id:"s2", name:"Отправленные (2)", remote_name:"Отправленные"},
+    {...folder, id:"s3", name:"Отправленные · Архив", remote_name:"Archive/Sent"},
+    {...folder, id:"sp1", name:"Спам", remote_name:"Junk", folder_type:"spam" as const, unread_count:2},
+    {...folder, id:"sp2", name:"Спам (2)", remote_name:"Нежелательная почта", folder_type:"spam" as const, unread_count:3},
+    {...folder, id:"tr2", name:"Корзина (2)", remote_name:"Trash", folder_type:"trash" as const, unread_count:0, is_favorite:true},
+    {...folder, id:"tr1", name:"Корзина", remote_name:"Удаленные элементы", folder_type:"trash" as const, unread_count:1},
+    {...folder, id:"tr3", name:"Корзина · Архив", remote_name:"Archive/Trash", folder_type:"trash" as const, unread_count:0},
+    {...folder, id:"c1", name:"Проекты", remote_name:"Projects", folder_type:"custom" as const, unread_count:0},
+    {...folder, id:"c2", name:"Проекты (2)", remote_name:"Projects2", folder_type:"custom" as const, unread_count:0},
+  ]);
+  assert.equal(views.length, 7);
   assert.deepEqual(views[0].memberIds, ["s","s2"]);
   assert.equal(views[0].unread_count, 2);
+  assert.equal(views[1].name, "Отправленные · Архив");
+  assert.equal(views[2].name, "Спам");
+  assert.deepEqual(views[2].memberIds, ["sp1","sp2"]);
+  assert.equal(views[2].unread_count, 5);
+  assert.equal(views[3].name, "Корзина");
+  assert.deepEqual(views[3].memberIds, ["tr2","tr1"]);
+  assert.equal(views[3].unread_count, 1);
+  assert.equal(views[3].is_favorite, true);
+  assert.equal(views[4].name, "Корзина · Архив");
+  assert.equal(views[5].name, "Проекты");
+  assert.equal(views[6].name, "Проекты (2)");
 });
 
 test("inline parts match percent-encoded CID references and only safe types get previews", () => {

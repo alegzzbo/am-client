@@ -162,6 +162,17 @@ fn cached_imap_folders_have_readable_distinct_labels_and_unicode_search() {
         assert!(folders.iter().any(|f| f.name == "Входящие"));
         assert!(folders.iter().any(|f| f.name == "Входящие · Work"));
         assert!(folders.iter().all(|f| !f.name.contains("INBOX")));
+        let _empty_trash = upsert_folder(tx, &sample_folder(&acc.id, "Trash", "Trash", FolderType::Trash))?;
+        let active_trash = upsert_folder(tx, &sample_folder(&acc.id, "Удаленные элементы", "Удаленные элементы", FolderType::Trash))?;
+        save_message_full(tx, &sample_message(&acc.id, &active_trash.id, Some(2), "Удалено", 2), None, None, None, None, &[])?;
+        let trash_folders: Vec<_> = list_folders(tx, &acc.id)?
+            .into_iter()
+            .filter(|f| f.folder_type == FolderType::Trash)
+            .collect();
+        assert_eq!(trash_folders.len(), 2);
+        assert_eq!(trash_folders[0].id, active_trash.id);
+        assert_eq!(trash_folders[0].name, "Корзина");
+        assert_eq!(trash_folders[1].name, "Корзина (2)");
         Ok(())
     }).expect("cached mailbox names");
 }

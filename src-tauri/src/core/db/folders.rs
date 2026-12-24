@@ -120,7 +120,11 @@ pub fn list_folders(conn: &Connection, account_id: &str) -> CoreResult<Vec<Folde
                       WHEN 'spam' THEN 3
                       WHEN 'trash' THEN 4
                       ELSE 5
-                  END, name COLLATE NOCASE ASC"
+                  END,
+                  is_special_use DESC,
+                  (SELECT COUNT(*) FROM messages m WHERE m.folder_id = folders.id) DESC,
+                  last_synced_uid DESC,
+                  name COLLATE NOCASE ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![account_id], map_folder)?;
