@@ -28,9 +28,9 @@ use crate::core::smtp::{
     build_lettre_message,
 };
 use crate::core::sync::{
-    BackoffConfig, DeleteMessagePayload, MoveMessagePayload, SendEmailPayload, SetFlaggedPayload,
-    SetPinnedPayload, SetReadPayload, SyncAction, enqueue_action, process_account_queue_once,
-    sync_account, sync_folder_messages,
+    BackoffConfig, DeleteMessagePayload, MoveMessagePayload, QueueProcessOptions, SendEmailPayload,
+    SetFlaggedPayload, SetPinnedPayload, SetReadPayload, SyncAction, enqueue_action,
+    process_account_queue_once, sync_account, sync_folder_messages,
 };
 
 #[derive(Default)]
@@ -282,15 +282,15 @@ async fn stalled_append_does_not_block_sync_or_resend_accepted_mail() {
     let mut other = MockImapClient { stall_append: true, ..Default::default() };
     let policy = BackoffConfig::default();
     let (a, b) = tokio::join!(
-        process_account_queue_once(&db, &account, &mut imap, &smtp, None, 123, 10, policy),
-        process_account_queue_once(&db, &account, &mut other, &smtp, None, 123, 10, policy),
+        process_account_queue_once(&db, &account, &mut imap, &smtp, None, QueueProcessOptions { now_ts: 123, batch_size: 10 }, policy),
+        process_account_queue_once(&db, &account, &mut other, &smtp, None, QueueProcessOptions { now_ts: 123, batch_size: 10 }, policy),
     );
     assert!(matches!((&a, &b),
         (Err(CoreError::SentCopy(_)), Ok(_)) | (Ok(_), Err(CoreError::SentCopy(_)))
     ));
     assert_eq!(db.with_conn(|c| get_sync_item(c, &item.id)).expect("sent").status, SyncStatus::Completed);
     imap.stall_append = false;
-    let retry = process_account_queue_once(&db, &account, &mut imap, &smtp, None, 999, 10, policy)
+    let retry = process_account_queue_once(&db, &account, &mut imap, &smtp, None, QueueProcessOptions { now_ts: 999, batch_size: 10 }, policy)
         .await.expect("next sync");
     assert_eq!(retry.picked_up, 0);
     assert_eq!(smtp.sent_count(), 1);
@@ -867,7 +867,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp, None, 1000, 20, backoff,
+        &mock_smtp, None, QueueProcessOptions { now_ts: 1000, batch_size: 20 }, backoff,
     )
     .await
     .expect("run 1");
@@ -895,7 +895,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp, None, 1005, 20, backoff,
+        &mock_smtp, None, QueueProcessOptions { now_ts: 1005, batch_size: 20 }, backoff,
     )
     .await
     .expect("run early");
@@ -906,7 +906,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp, None, 1010, 20, backoff,
+        &mock_smtp, None, QueueProcessOptions { now_ts: 1010, batch_size: 20 }, backoff,
     )
     .await
     .expect("run 2");
@@ -951,7 +951,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp, None, 2000, 10, backoff,
+        &mock_smtp, None, QueueProcessOptions { now_ts: 2000, batch_size: 10 }, backoff,
     )
     .await
     .expect("fail 1");
@@ -961,7 +961,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp, None, 2010, 10, backoff,
+        &mock_smtp, None, QueueProcessOptions { now_ts: 2010, batch_size: 10 }, backoff,
     )
     .await
     .expect("fail 2");
@@ -1154,7 +1154,7 @@ async fn real_async_imap_client_talks_to_local_loopback_imap_server() {
 
     let delivery = enqueue_action(&db, &account_id, &sample_send(), None).await.expect("enqueue");
     let smtp = MockSmtpClient::default();
-    let sent = process_account_queue_once(&db, &account_id, &mut client, &smtp, None, 123, 10, BackoffConfig::default())
+    let sent = process_account_queue_once(&db, &account_id, &mut client, &smtp, None, QueueProcessOptions { now_ts: 123, batch_size: 10 }, BackoffConfig::default())
         .await.expect("append to sent");
     assert_eq!(sent.completed, 1);
     assert_eq!(db.with_conn(|c| get_sync_item(c, &delivery.id)).expect("sent").status, SyncStatus::Completed);
@@ -1298,8 +1298,7 @@ async fn real_lettre_smtp_client_sends_to_local_loopback_smtp_server() {
         &mut mock_imap,
         &smtp,
         None,
-        1_700_000_000,
-        10,
+        QueueProcessOptions { now_ts: 1_700_000_000, batch_size: 10 },
         BackoffConfig::default(),
     )
     .await

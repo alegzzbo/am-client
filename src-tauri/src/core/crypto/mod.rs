@@ -215,6 +215,8 @@ pub trait CryptoProviderExt: CryptoProvider {
     }
 }
 
+impl CryptoProviderExt for PassiveCryptoProvider {}
+
 /// Active crypto engine with PGP/S/MIME support (enabled via `crypto-unix` or `crypto-windows` features).
 #[cfg(feature = "crypto-unix")]
 pub mod engine;

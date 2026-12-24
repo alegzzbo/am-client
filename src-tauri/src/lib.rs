@@ -124,6 +124,7 @@ pub fn run() {
             commands::mail::message_previews,
             commands::mail::get_message_detail,
             commands::mail::redecode_message,
+            commands::mail::decrypt_message,
             commands::mail::open_message_window,
             commands::mail::list_thread_messages,
             commands::mail::save_draft,

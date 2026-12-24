@@ -107,7 +107,13 @@ pub async fn sync_folder_messages<I: ImapClient + ?Sized>(
     crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages: usize,
 ) -> CoreResult<FolderSyncReport> {
-    sync_folder_messages_cached(db, account_id, folder_id, imap, crypto_engine, max_messages, None, None).await
+    sync_folder_messages_cached(db, account_id, folder_id, imap, crypto_engine, max_messages, SyncFolderMessagesOptions::default()).await
+}
+
+#[derive(Default)]
+pub(crate) struct SyncFolderMessagesOptions<'a> {
+    pub cache: Option<&'a std::path::Path>,
+    pub progress: Option<&'a (dyn Fn(usize, usize) + Sync + 'a)>,
 }
 
 pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
@@ -117,8 +123,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
     imap: &mut I,
     crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages: usize,
-    cache: Option<&std::path::Path>,
-    progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+    options: SyncFolderMessagesOptions<'_>,
 ) -> CoreResult<FolderSyncReport> {
     let folder_id_owned = folder_id.to_owned();
     let folder = db
@@ -282,7 +287,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
         })
         .await?;
 
-        if let Some(dir) = cache {
+        if let Some(dir) = options.cache {
             for item in &mut prepared {
                 for (att, part) in item.attachments.iter_mut().zip(&item.parsed.attachments) {
                     // Large non-inline files are fetched on demand.
@@ -422,7 +427,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
 
         effective_last_uid = next_last_uid;
         fetched_messages += saved_count;
-        if let Some(update) = progress {
+        if let Some(update) = options.progress {
             update(fetched_messages, uids.len());
         }
         notification_candidates.extend(batch_candidates);

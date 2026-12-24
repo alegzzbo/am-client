@@ -131,8 +131,9 @@ use crate::core::smtp::{
 };
 use crate::core::sync::{
     AccountSyncReport, BackoffConfig, DeleteMessagePayload,
-    MoveMessagePayload, QueueRunReport, SendEmailPayload, SetFlaggedPayload, SetPinnedPayload,
-    SetReadPayload, SyncAction, enqueue_action, process_account_queue_once, engine::sync_folder_messages_cached,
+    MoveMessagePayload, QueueProcessOptions, QueueRunReport, SendEmailPayload, SetFlaggedPayload, SetPinnedPayload,
+    SetReadPayload, SyncAction, enqueue_action, process_account_queue_once,
+    engine::{SyncFolderMessagesOptions, sync_folder_messages_cached},
     sync_folders,
 };
 
@@ -2018,8 +2019,10 @@ impl MailService {
             &mut imap,
             &smtp,
             self.crypto_engine.clone(),
-            now_unix_secs(),
-            50,
+            QueueProcessOptions {
+                now_ts: now_unix_secs(),
+                batch_size: 50,
+            },
             BackoffConfig::default(),
         )
         .await;
@@ -2064,8 +2067,10 @@ impl MailService {
             imap,
             smtp,
             self.crypto_engine.clone(),
-            now_ts,
-            50,
+            QueueProcessOptions {
+                now_ts,
+                batch_size: 50,
+            },
             BackoffConfig::default(),
         )
         .await
@@ -2135,8 +2140,10 @@ impl MailService {
                 imap,
                 self.crypto_engine.clone(),
                 max_messages_per_folder,
-                Some(&self.attachments_dir),
-                Some(&progress),
+                SyncFolderMessagesOptions {
+                    cache: Some(&self.attachments_dir),
+                    progress: Some(&progress),
+                },
             )
             .await
             {

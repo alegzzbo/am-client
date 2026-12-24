@@ -17,7 +17,9 @@ pub use engine::{
     AccountSyncReport, DEFAULT_MAX_MESSAGES_PER_SYNC, FolderSyncReport, sync_account,
     sync_folder_messages, sync_folders,
 };
-pub use queue_worker::{BackoffConfig, QueueRunReport, process_account_queue_once};
+pub use queue_worker::{
+    BackoffConfig, QueueProcessOptions, QueueRunReport, process_account_queue_once,
+};
 
 pub(crate) async fn cache_part(dir: &std::path::Path, data: &[u8]) -> CoreResult<String> {
     tokio::fs::create_dir_all(dir).await?;

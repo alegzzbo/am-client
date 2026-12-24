@@ -23,14 +23,16 @@
 //! # Usage
 //!
 //! ```rust,no_run
-//! use am_client_lib::core::crypto::{WireEngine, ProtectionOptions, SmimeOptions};
-//! use am_client_lib::core::crypto::WindowsCryptoEngine;
+//! use am_client_lib::core::crypto::{
+//!     CryptoProviderExt, PassiveCryptoProvider, ProtectionOptions, SmimeOptions, WireEngine,
+//! };
 //! use am_client_lib::core::smtp::OutgoingEmail;
 //!
 //! #[tokio::main]
 //! async fn main() -> anyhow::Result<()> {
-//!     let crypto = WindowsCryptoEngine::new()?;
-//!     let wire = WireEngine::new(std::sync::Arc::new(crypto));
+//!     let crypto: std::sync::Arc<dyn CryptoProviderExt> =
+//!         std::sync::Arc::new(PassiveCryptoProvider);
+//!     let wire = WireEngine::new(crypto);
 //!
 //!     let email = OutgoingEmail {
 //!         from: "sender@example.com".to_string(),
@@ -47,10 +49,10 @@
 //!             sign: true,
 //!             encrypt: true,
 //!             ..Default::default()
-//!         })
+//!         }),
 //!     ).await?;
 //!
-//!     // Send protected.rfc822_bytes via SMTP
+//!     let _ = protected.rfc822_bytes;
 //!     Ok(())
 //! }
 //! ```
@@ -872,7 +874,7 @@ mod tests {
     #[test]
     fn test_passive_detects_pgp_signed_inline() {
         use crate::core::crypto::{CryptoScheme, PassiveCryptoProvider, SignatureState};
-        use crate::core::db::models::{Attachment, MessageBody, MessageDetail, MessageHeader};
+        use crate::core::db::models::{MessageBody, MessageDetail, MessageHeader};
 
         let body = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nHello World\n-----BEGIN PGP SIGNATURE-----\n...\n-----END PGP SIGNATURE-----";
         let detail = MessageDetail {
@@ -926,7 +928,7 @@ mod tests {
 
     #[test]
     fn test_passive_detects_smime_signed() {
-        use crate::core::crypto::{CryptoScheme, PassiveCryptoProvider, SignatureState};
+        use crate::core::crypto::{CryptoScheme, PassiveCryptoProvider};
         use crate::core::db::models::{Attachment, MessageBody, MessageDetail, MessageHeader};
 
         let detail = MessageDetail {

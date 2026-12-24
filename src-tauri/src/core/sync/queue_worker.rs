@@ -53,6 +53,13 @@ pub struct QueueRunReport {
     pub failed: usize,
 }
 
+/// Execution parameters for [`process_account_queue_once`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueueProcessOptions {
+    pub now_ts: i64,
+    pub batch_size: usize,
+}
+
 /// Processes a batch of ready `sync_queue` actions for an account using the supplied IMAP/SMTP clients.
 pub async fn process_account_queue_once<I, S>(
     db: &Database,
@@ -60,14 +67,15 @@ pub async fn process_account_queue_once<I, S>(
     imap: &mut I,
     smtp: &S,
     crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
-    now_ts: i64,
-    batch_size: usize,
+    options: QueueProcessOptions,
     backoff: BackoffConfig,
 ) -> CoreResult<QueueRunReport>
 where
     I: ImapClient + ?Sized,
     S: SmtpClient + ?Sized,
 {
+    let now_ts = options.now_ts;
+    let batch_size = options.batch_size;
     let acc_id = account_id.to_owned();
     let ready_items = db
         .with_conn_async(move |conn| fetch_ready_sync_items(conn, &acc_id, now_ts, batch_size))

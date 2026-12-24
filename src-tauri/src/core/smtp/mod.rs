@@ -439,13 +439,11 @@ impl SmtpClient for LettreSmtpClient {
         
         // Extract recipients (to, cc, bcc)
         let mut recipients = Vec::new();
-        for list in [parsed.to(), parsed.cc(), parsed.bcc()] {
-            if let Some(addrs) = list {
-                for addr in addrs.iter() {
-                    if let mail_parser::Address::Mailbox(mb) = addr {
-                        if let Some(a) = mb.address() {
-                            recipients.push(a.to_string());
-                        }
+        for addrs in [parsed.to(), parsed.cc(), parsed.bcc()].into_iter().flatten() {
+            for addr in addrs.iter() {
+                if let mail_parser::Address::Mailbox(mb) = addr {
+                    if let Some(a) = mb.address() {
+                        recipients.push(a.to_string());
                     }
                 }
             }
