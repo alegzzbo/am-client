@@ -610,6 +610,12 @@ fn apply_single_action(
                     snoozed_until_ts: header.snoozed_until_ts,
                     has_attachments: header.has_attachments,
                     raw_size: header.raw_size,
+                    // Copy crypto fields
+                    crypto_scheme: header.crypto_scheme,
+                    is_signed: header.is_signed,
+                    is_encrypted: header.is_encrypted,
+                    signature_state: header.signature_state,
+                    signature_summary: header.signature_summary.clone(),
                 };
                 let new_atts: Vec<NewAttachment> = detail
                     .attachments
@@ -632,6 +638,8 @@ fn apply_single_action(
                         .body
                         .as_ref()
                         .and_then(|b| b.text_html_sanitized.as_deref()),
+                    detail.body.as_ref().and_then(|b| b.text_plain_decrypted.as_deref()),
+                    detail.body.as_ref().and_then(|b| b.text_html_decrypted.as_deref()),
                     &new_atts,
                 )?;
                 if let Some(uid) = header.remote_uid.and_then(|u| u32::try_from(u).ok()) {
@@ -847,6 +855,12 @@ mod tests {
                     auth_type: AuthType::Password,
                     credential_ref: "account:rules".to_owned(),
                     created_at: Some(100),
+                    crypto_scheme: Some(0),
+                    auto_sign: Some(false),
+                    auto_encrypt: Some(false),
+                    sign_cert_thumbprint: None,
+                    auto_decrypt: Some(false),
+                    auto_verify: Some(false),
                 },
             )?;
             let inbox = upsert_folder(
@@ -996,8 +1010,15 @@ mod tests {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 512,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Требуется оплата счета №42."),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -1053,8 +1074,15 @@ mod tests {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size: 120,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("buy now"),
+                None,
+                None,
                 None,
                 &[],
             )?;

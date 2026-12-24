@@ -97,6 +97,13 @@ export interface Account {
   auth_type: AuthType;
   credential_ref: string;
   created_at: number;
+  // Crypto settings
+  crypto_scheme: number; // 0=none, 1=pgp, 2=smime
+  auto_sign: boolean;
+  auto_encrypt: boolean;
+  sign_cert_thumbprint?: string | null;
+  auto_decrypt: boolean;
+  auto_verify: boolean;
 }
 
 export interface CreateAccountRequest {
@@ -111,6 +118,13 @@ export interface CreateAccountRequest {
   imap_security?: ImapSecurity | null;
   smtp_security?: SmtpSecurity | null;
   verify_connection?: boolean | null;
+  // Crypto settings
+  crypto_scheme?: number; // 0=none, 1=pgp, 2=smime
+  auto_sign?: boolean;
+  auto_encrypt?: boolean;
+  sign_cert_thumbprint?: string | null;
+  auto_decrypt?: boolean;
+  auto_verify?: boolean;
 }
 
 export interface UpdateAccountRequest {
@@ -126,6 +140,13 @@ export interface UpdateAccountRequest {
   imap_security?: ImapSecurity | null;
   smtp_security?: SmtpSecurity | null;
   verify_connection?: boolean | null;
+  // Crypto settings
+  crypto_scheme?: number; // 0=none, 1=pgp, 2=smime
+  auto_sign?: boolean;
+  auto_encrypt?: boolean;
+  sign_cert_thumbprint?: string | null;
+  auto_decrypt?: boolean;
+  auto_verify?: boolean;
 }
 
 export interface Folder {
@@ -162,6 +183,12 @@ export interface MessageHeader {
   snoozed_until_ts: number | null;
   has_attachments: boolean;
   raw_size: number;
+  // Crypto fields
+  crypto_scheme: number;
+  is_signed: boolean;
+  is_encrypted: boolean;
+  signature_state: number;
+  signature_summary: string;
 }
 
 export type MessageIndexEntry = Pick<MessageHeader,
@@ -176,6 +203,9 @@ export interface MessageBody {
   message_id: string;
   text_plain: string | null;
   text_html_sanitized: string | null;
+  // Decrypted content (for S/MIME/PGP decryption)
+  text_plain_decrypted: string | null;
+  text_html_decrypted: string | null;
 }
 
 export interface AttachedEmail {
@@ -269,12 +299,34 @@ export interface OutgoingEmail {
   read_receipt_to?: string | null;
 }
 
+export type CryptoScheme = "none" | "smime" | "pgp";
+
+export interface SmimeOptions {
+  sign: boolean;
+  encrypt: boolean;
+  sign_cert_thumbprint?: string | null;
+  // Mapping of recipient email -> certificate thumbprint for encryption
+  recipient_certs?: Record<string, string>;
+}
+
+export interface PgpOptions {
+  sign: boolean;
+  encrypt: boolean;
+  sign_key_fingerprint?: string | null;
+}
+
+export type ProtectionOptions =
+  | { scheme: "none" }
+  | { scheme: "smime"; options: SmimeOptions }
+  | { scheme: "pgp"; options: PgpOptions };
+
 export interface SendEmailRequest {
   attached_message_id?: string | null;
   account_id: string;
   email: OutgoingEmail;
   draft_message_id?: string | null;
   send_at_ts?: number | null;
+  protection?: ProtectionOptions;
 }
 
 export interface SaveDraftRequest {
@@ -781,7 +833,6 @@ export interface AttachmentSearchHit {
   match_snippet: string | null;
 }
 
-export type CryptoScheme = "none" | "pgp" | "smime";
 export type SignatureState = "not_signed" | "unverified" | "valid" | "invalid";
 
 export interface MessageCryptoStatus {
@@ -831,4 +882,5 @@ export interface ComposerDraft {
   html: string;
   inReplyTo: string | null;
   references: string | null;
+  protection?: ProtectionOptions;
 }

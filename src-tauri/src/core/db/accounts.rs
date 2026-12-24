@@ -9,7 +9,8 @@ use crate::core::db::now_unix_secs;
 use crate::core::error::{CoreError, CoreResult};
 
 const ACCOUNT_COLUMNS: &str =
-    "id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, auth_type, credential_ref, created_at";
+    "id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, auth_type, credential_ref, created_at,
+     crypto_scheme, auto_sign, auto_encrypt, sign_cert_thumbprint, auto_decrypt, auto_verify";
 
 fn map_account(row: &Row<'_>) -> rusqlite::Result<Account> {
     let auth_raw: String = row.get(7)?;
@@ -25,6 +26,14 @@ fn map_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Integer, Box::new(err))
     })?;
 
+    // Crypto fields (indexes 10-15)
+    let crypto_scheme: i64 = row.get(10).unwrap_or(0);
+    let auto_sign: i64 = row.get(11).unwrap_or(0);
+    let auto_encrypt: i64 = row.get(12).unwrap_or(0);
+    let sign_cert_thumbprint: Option<String> = row.get(13).unwrap_or(None);
+    let auto_decrypt: i64 = row.get(14).unwrap_or(1);
+    let auto_verify: i64 = row.get(15).unwrap_or(1);
+
     Ok(Account {
         id: row.get(0)?,
         email: row.get(1)?,
@@ -36,6 +45,12 @@ fn map_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         auth_type,
         credential_ref: row.get(8)?,
         created_at: row.get(9)?,
+        crypto_scheme,
+        auto_sign: auto_sign != 0,
+        auto_encrypt: auto_encrypt != 0,
+        sign_cert_thumbprint,
+        auto_decrypt: auto_decrypt != 0,
+        auto_verify: auto_verify != 0,
     })
 }
 
@@ -56,9 +71,16 @@ pub fn create_account(conn: &Connection, input: &NewAccount) -> CoreResult<Accou
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let created_at = input.created_at.unwrap_or_else(now_unix_secs);
 
+    let crypto_scheme = input.crypto_scheme.unwrap_or(0);
+    let auto_sign = input.auto_sign.unwrap_or(false) as i64;
+    let auto_encrypt = input.auto_encrypt.unwrap_or(false) as i64;
+    let auto_decrypt = input.auto_decrypt.unwrap_or(true) as i64;
+    let auto_verify = input.auto_verify.unwrap_or(true) as i64;
+
     conn.execute(
-        "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, auth_type, credential_ref, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, auth_type, credential_ref, created_at,
+                              crypto_scheme, auto_sign, auto_encrypt, sign_cert_thumbprint, auto_decrypt, auto_verify)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             id,
             email,
@@ -70,6 +92,12 @@ pub fn create_account(conn: &Connection, input: &NewAccount) -> CoreResult<Accou
             input.auth_type.as_str(),
             input.credential_ref.trim(),
             created_at,
+            crypto_scheme,
+            auto_sign,
+            auto_encrypt,
+            input.sign_cert_thumbprint,
+            auto_decrypt,
+            auto_verify,
         ],
     )?;
 
@@ -113,7 +141,9 @@ pub fn update_account(conn: &Connection, account: &Account) -> CoreResult<Accoun
     let affected = conn.execute(
         "UPDATE accounts
          SET email = ?2, display_name = ?3, imap_host = ?4, imap_port = ?5,
-             smtp_host = ?6, smtp_port = ?7, auth_type = ?8, credential_ref = ?9
+             smtp_host = ?6, smtp_port = ?7, auth_type = ?8, credential_ref = ?9,
+             crypto_scheme = ?10, auto_sign = ?11, auto_encrypt = ?12,
+             sign_cert_thumbprint = ?13, auto_decrypt = ?14, auto_verify = ?15
          WHERE id = ?1",
         params![
             account.id,
@@ -125,6 +155,12 @@ pub fn update_account(conn: &Connection, account: &Account) -> CoreResult<Accoun
             i64::from(account.smtp_port),
             account.auth_type.as_str(),
             account.credential_ref.trim(),
+            account.crypto_scheme,
+            account.auto_sign as i64,
+            account.auto_encrypt as i64,
+            account.sign_cert_thumbprint,
+            account.auto_decrypt as i64,
+            account.auto_verify as i64,
         ],
     )?;
     if affected == 0 {

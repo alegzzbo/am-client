@@ -34,6 +34,9 @@ pub struct SendEmailPayload {
     pub draft_message_id: Option<String>,
     #[serde(default)]
     pub sent_folder_remote: Option<String>,
+    /// Optional crypto protection (S/MIME or PGP sign/encrypt).
+    #[serde(default)]
+    pub protection: Option<crate::core::crypto::ProtectionOptions>,
 }
 
 /// Typed payload for `action_type = "set_read"`.

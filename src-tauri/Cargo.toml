@@ -1,6 +1,6 @@
 [package]
 name = "am-client"
-version = "0.1.12"
+version = "0.1.13"
 description = "Desktop email client powered by Tauri v2, React, TypeScript, and SQLite FTS5"
 authors = ["AM Client Contributors"]
 edition = "2021"
@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
@@ -35,14 +36,30 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+tempfile = "3"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+
+# Cross-platform crypto (optional features for different backends)
+sequoia-openpgp = { version = "=1.20.0", features = ["compression", "crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"], default-features = false, optional = true }
+openssl = { version = "0.10", features = ["v110"], optional = true }
+x509-parser = { version = "0.16", features = ["validate", "verify"], optional = true }
+pkcs7 = { version = "0.3", optional = true }
+der = { version = "0.8", optional = true }
+pem = { version = "2.0", optional = true }
+sha1 = { version = "0.10", optional = true }
+
+[features]
+default = []
+# Windows: S/MIME via pure Rust crypto (no PowerShell, no OpenSSL system dep), PGP via sequoia-openpgp
+crypto-windows = ["sequoia-openpgp", "x509-parser", "pkcs7", "der", "pem", "sha1"]
+# Unix: S/MIME via OpenSSL, PGP via sequoia
+crypto-unix = ["sequoia-openpgp", "openssl", "x509-parser", "pkcs7", "der", "pem"]
 
 [target.'cfg(windows)'.dependencies]
-tauri-plugin-updater = "2"
 winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory"] }
-tempfile = "3"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-tempfile = "3"

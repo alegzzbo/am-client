@@ -101,6 +101,14 @@ pub async fn redecode_message(
 }
 
 #[tauri::command]
+pub async fn decrypt_message(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<MessageDetail, CommandError> {
+    state.service.decrypt_message(message_id).await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn open_message_window(
     app: AppHandle,
     state: State<'_, AppState>,

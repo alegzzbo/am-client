@@ -16,6 +16,7 @@ import {
   Quote,
   Redo2,
   Send,
+  Shield,
   Strikethrough,
   Undo2,
   X,
@@ -40,6 +41,7 @@ import type {
   ComposerDraft,
   ContactSuggestion,
   OutgoingAttachment,
+  ProtectionOptions,
   ReplyTemplate,
   SaveDraftRequest,
   SendEmailRequest,
@@ -48,6 +50,13 @@ import type {
 
 interface ComposerPaneProps {
   account: Account;
+  smimeCertificates: Array<{
+    thumbprint: string;
+    email: string;
+    display_name: string;
+    expiry: string;
+    has_private_key: boolean;
+  }>;
   draft: ComposerDraft;
   templates: ReplyTemplate[];
   signatures: Signature[];
@@ -73,6 +82,7 @@ const MailSignature = TiptapNode.create({
 
 export function ComposerPane({
   account,
+  smimeCertificates,
   draft,
   templates,
   signatures,
@@ -101,6 +111,8 @@ export function ComposerPane({
   const [requestReadReceipt, setRequestReadReceipt] = useState(draft.requestReadReceipt ?? false);
   const [showSendLater, setShowSendLater] = useState(false);
   const [sendLaterInput, setSendLaterInput] = useState("");
+  // Recipient certificate picker for S/MIME encryption
+  const [showRecipientCertPicker, setShowRecipientCertPicker] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -120,6 +132,23 @@ export function ComposerPane({
     editor.commands.setContent(applySignatureToDraftHtml(editor.getHTML(), signature));
     setShowSignatureMenu(false);
   };
+
+  // Initialize crypto protection from account defaults for new drafts
+  useEffect(() => {
+    if (!draft.protection && (account.auto_sign || account.auto_encrypt)) {
+      const scheme = account.crypto_scheme === 2 ? "smime" : account.crypto_scheme === 1 ? "pgp" : "smime";
+      onUpdateDraft({
+        protection: {
+          scheme,
+          options: {
+            sign: account.auto_sign,
+            encrypt: account.auto_encrypt,
+            sign_cert_thumbprint: account.sign_cert_thumbprint,
+          },
+        } as ProtectionOptions,
+      });
+    }
+  }, [account, draft.protection, onUpdateDraft]);
 
   // Debounced auto-save draft into local SQLite.
   useEffect(() => {
@@ -221,6 +250,7 @@ export function ComposerPane({
         draft_message_id: draftId,
         attached_message_id: draft.attachedMessage?.id ?? null,
         send_at_ts: scheduledSendAtTs ?? null,
+        protection: draft.protection,
         email: {
           from: fromFormatted,
           to,
@@ -355,6 +385,96 @@ export function ComposerPane({
           </div>
         </div>
 
+        {/* Cryptographic Protection Options (S/MIME / PGP) */}
+        <div className="space-y-2 border-b border-slate-800 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-slate-300 font-medium">
+            <Shield className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Криптографическая защита</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            {(() => {
+              const isSmime = draft.protection?.scheme !== "pgp";
+              const opts = draft.protection?.scheme === "smime" ? draft.protection.options :
+                            draft.protection?.scheme === "pgp" ? draft.protection.options :
+                            { sign: false, encrypt: false, sign_cert_thumbprint: undefined, recipient_certs: {} };
+              const smimeOpts = opts as { recipient_certs?: Record<string, string>; sign?: boolean; encrypt?: boolean; sign_cert_thumbprint?: string | null };
+              return (
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={opts.sign ?? false}
+                      onChange={(e) => onUpdateDraft({
+                        protection: {
+                          scheme: isSmime ? "smime" : "pgp",
+                          options: { ...opts, sign: e.target.checked },
+                        },
+                      })}
+                      className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
+                    />
+                    <span className="text-slate-100">Подписать ({isSmime ? "S/MIME" : "PGP"})</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={opts.encrypt ?? false}
+                      onChange={(e) => onUpdateDraft({
+                        protection: {
+                          scheme: isSmime ? "smime" : "pgp",
+                          options: { ...opts, encrypt: e.target.checked },
+                        },
+                      })}
+                      className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
+                    />
+                    <span className="text-slate-100">Зашифровать ({isSmime ? "S/MIME" : "PGP"})</span>
+                  </label>
+                  {smimeOpts.encrypt && isSmime && (
+                    <div className="flex flex-wrap items-center gap-2 ml-2">
+                      <span className="text-amber-200 text-[10px]">
+                        Требуются сертификаты получателей
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowRecipientCertPicker(true)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 transition"
+                        aria-label="Выбрать сертификаты получателей"
+                      >
+                        <span>Сертификаты: </span>
+                        {Object.keys(smimeOpts.recipient_certs ?? {}).length > 0 ? (
+                          Object.entries(smimeOpts.recipient_certs ?? {}).map(([email, thumbprint]) => (
+                            <span key={email} className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200 text-[9px] font-mono">
+                              {email} ({thumbprint.slice(0, 8)}...)
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-slate-500">не выбраны</span>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+
+        <RecipientCertPicker
+          isOpen={showRecipientCertPicker}
+          onClose={() => setShowRecipientCertPicker(false)}
+          smimeCertificates={smimeCertificates}
+          draft={draft}
+          onUpdateDraft={onUpdateDraft as (patch: Partial<{
+            protection?: {
+              scheme?: string;
+              options?: {
+                sign?: boolean;
+                encrypt?: boolean;
+                sign_cert_thumbprint?: string | null;
+                recipient_certs?: Record<string, string>;
+              };
+            };
+          }>) => void}
+        />
         {/* TipTap Formatting Toolbar */}
         <div
           className="flex flex-wrap items-center gap-1 border-b border-slate-800 bg-slate-900/40 px-4 py-1.5"
@@ -903,3 +1023,169 @@ function RecipientAutocompleteInput({
     </div>
   );
 }
+
+function RecipientCertPicker({
+  isOpen,
+  onClose,
+  smimeCertificates,
+  draft,
+  onUpdateDraft,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  smimeCertificates: Array<{
+    thumbprint: string;
+    email: string;
+    display_name: string;
+    expiry: string;
+    has_private_key: boolean;
+  }>;
+  draft: {
+    to: string;
+    cc: string;
+    bcc: string;
+    protection?: {
+      scheme?: string;
+      options?: {
+        sign?: boolean;
+        encrypt?: boolean;
+        sign_cert_thumbprint?: string | null;
+        recipient_certs?: Record<string, string>;
+      };
+    };
+  };
+  onUpdateDraft: (patch: Partial<{
+    protection?: {
+      scheme?: string;
+      options?: {
+        sign?: boolean;
+        encrypt?: boolean;
+        sign_cert_thumbprint?: string | null;
+        recipient_certs?: Record<string, string>;
+      };
+    };
+  }>) => void;
+}) {
+  if (!isOpen) return null;
+
+  const opts = draft.protection?.options ?? { sign: false, encrypt: false, sign_cert_thumbprint: undefined };
+  const recipientEmails = [
+    ...parseRecipientInput(draft.to),
+    ...parseRecipientInput(draft.cc),
+    ...parseRecipientInput(draft.bcc),
+  ].filter((email) => email.trim().length > 0);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4" role="dialog" aria-modal="true" aria-label="Выбор сертификатов получателей">
+      <div className="w-full max-w-2xl max-h-[80vh] rounded-xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden flex flex-col">
+        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+          <h3 className="text-sm font-semibold text-slate-100">Сертификаты получателей для шифрования S/MIME</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            aria-label="Закрыть"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <p className="text-[11px] text-slate-400">
+            Для каждого получателя выберите сертификат из хранилища Windows. Сертификат должен содержать email получателя.
+          </p>
+          {recipientEmails.length === 0 ? (
+            <p className="text-amber-300 text-sm">Сначала укажите получателей в полях «Кому», «Копия» или «Скрытая копия».</p>
+          ) : (
+            <div className="space-y-3">
+              {recipientEmails.map((email) => {
+                const selectedThumbprint = opts.recipient_certs?.[email] ?? null;
+                const matchingCerts = smimeCertificates.filter(
+                  (cert) => cert.email.toLowerCase() === email.toLowerCase() && cert.has_private_key === false
+                );
+                return (
+                  <div key={email} className="rounded-lg border border-slate-700 bg-slate-800/50 p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-100">{email}</span>
+                      {matchingCerts.length === 0 && (
+                        <span className="text-rose-400 text-[10px]">Сертификат не найден в хранилище</span>
+                      )}
+                    </div>
+                    {matchingCerts.length > 0 && (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] text-slate-300">Выберите сертификат:</label>
+                        <div className="space-y-1">
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="radio"
+                              name={`recipient-cert-${email}`}
+                              value=""
+                              checked={!selectedThumbprint}
+                              onChange={() => onUpdateDraft({
+                                protection: {
+                                  scheme: "smime",
+                                  options: {
+                                    ...opts,
+                                    recipient_certs: Object.fromEntries(
+                                      Object.entries(opts.recipient_certs ?? {}).filter(([k]) => k !== email)
+                                    ),
+                                  },
+                                },
+                              })}
+                              className="h-3.5 w-3.5 accent-blue-500"
+                            />
+                            <span className="text-slate-300 text-sm">Не шифровать для этого получателя</span>
+                          </label>
+                          {matchingCerts.map((cert) => (
+                            <label key={cert.thumbprint} className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="radio"
+                                name={`recipient-cert-${email}`}
+                                value={cert.thumbprint}
+                                checked={selectedThumbprint === cert.thumbprint}
+                                onChange={() => onUpdateDraft({
+                                  protection: {
+                                    scheme: "smime",
+                                    options: {
+                                      ...opts,
+                                      recipient_certs: {
+                                        ...(opts.recipient_certs ?? {}),
+                                        [email]: cert.thumbprint,
+                                      },
+                                    },
+                                  },
+                                })}
+                                className="h-3.5 w-3.5 accent-blue-500"
+                              />
+                              <div className="flex-1 min-w-0 text-left text-sm">
+                                <p className="text-slate-100 truncate">
+                                  {cert.display_name} ({cert.thumbprint.slice(0, 16).toUpperCase()}...)
+                                </p>
+                                <p className="text-[10px] text-slate-400">
+                                  истекает {cert.expiry}
+                                </p>
+                              </div>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 border-t border-slate-800 px-4 py-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border border-slate-700 px-3 py-1.5 text-sm font-medium text-slate-300 hover:bg-slate-800"
+          >
+            Готово
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+

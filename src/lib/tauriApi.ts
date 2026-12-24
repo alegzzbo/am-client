@@ -132,6 +132,34 @@ export const mailApi = {
     invoke<void>("cancel_oauth_login", { sessionId }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
+  // S/MIME Certificates & Keys
+  importSmimeCertificate: (data: Uint8Array, password: string) =>
+    invoke<void>("import_smime_certificate", { data: Array.from(data), password }),
+  listSmimeCertificates: () =>
+    invoke<Array<{
+      thumbprint: string;
+      email: string;
+      display_name: string;
+      expiry: string;
+      has_private_key: boolean;
+    }>>("list_smime_certificates"),
+
+  // PGP Keys
+  importPgpKey: (data: Uint8Array) =>
+    invoke<void>("import_pgp_key", { data: Array.from(data) }),
+  listPgpKeys: () =>
+    invoke<Array<{
+      fingerprint: string;
+      email: string;
+      display_name: string;
+      expiry: string;
+      can_sign: boolean;
+      can_encrypt: boolean;
+      has_secret_key: boolean;
+    }>>("list_pgp_keys"),
+  exportPgpKey: (fingerprint: string) =>
+    invoke<string>("export_pgp_key", { fingerprint }),
+
   // Folders & Messages
   listFolders: (accountId: string) =>
     invoke<Folder[]>("list_folders", { accountId }),
@@ -163,6 +191,8 @@ export const mailApi = {
     invoke<ArrayBuffer>("attachment_bytes", { attachmentId, nestedIndex }),
   previewAttachedEmail: (attachmentId: string) =>
     invoke<AttachedEmail>("preview_attached_email", { attachmentId }),
+  decryptMessage: (messageId: string) =>
+    invoke<MessageDetail>("decrypt_message", { messageId }),
 
   // Optimistic actions & outgoing send
   sendEmail: (request: SendEmailRequest) =>

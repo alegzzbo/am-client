@@ -1,7 +1,9 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::{debug, warn};
 
+use crate::core::crypto::{CryptoProvider, CryptoProviderExt, inspect_and_unprotect};
 use crate::core::db::Database;
 use crate::core::db::folders::{get_folder, recalculate_unread_count, update_folder_sync_state, upsert_folder};
 use crate::core::db::messages::{get_message_header, save_message_full};
@@ -102,9 +104,10 @@ pub async fn sync_folder_messages<I: ImapClient + ?Sized>(
     account_id: &str,
     folder_id: &str,
     imap: &mut I,
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages: usize,
 ) -> CoreResult<FolderSyncReport> {
-    sync_folder_messages_cached(db, account_id, folder_id, imap, max_messages, None, None).await
+    sync_folder_messages_cached(db, account_id, folder_id, imap, crypto_engine, max_messages, None, None).await
 }
 
 pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
@@ -112,6 +115,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
     account_id: &str,
     folder_id: &str,
     imap: &mut I,
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages: usize,
     cache: Option<&std::path::Path>,
     progress: Option<&(dyn Fn(usize, usize) + Sync)>,
@@ -304,6 +308,32 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
         let folder_name_for_notif = folder.name.clone();
         let folder_type_for_notif = folder.folder_type;
         let validity_to_store = remote_uid_validity.or(folder.uid_validity);
+        // Pre-process crypto inspection outside the transaction (async)
+        let mut crypto_results = Vec::new();
+        for item in &prepared {
+            let result = if let Some(engine) = crypto_engine.as_ref() {
+                let raw_rfc822 = &item.remote.raw_rfc822;
+                match inspect_and_unprotect(engine.as_ref(), raw_rfc822).await {
+                    Ok(unprotected) => {
+                        let crypto_status = unprotected.crypto_status;
+                        Some((
+                            unprotected.parsed.text_plain.clone(),
+                            unprotected.parsed.text_html.clone(),
+                            crypto_status.as_ref().map(|s| s.scheme as i64).unwrap_or(0),
+                            crypto_status.as_ref().map(|s| s.is_signed).unwrap_or(false),
+                            crypto_status.as_ref().map(|s| s.is_encrypted).unwrap_or(false),
+                            crypto_status.as_ref().map(|s| s.signature_state as i64).unwrap_or(0),
+                            crypto_status.as_ref().map(|s| s.summary.clone()).unwrap_or_default(),
+                        ))
+                    }
+                    Err(_) => Some((None, None, 0, false, false, 0, String::new())),
+                }
+            } else {
+                None
+            };
+            crypto_results.push(result);
+        }
+
         let batch_candidates = db
             .with_tx_async(move |tx| {
                 let fallback_now = now_unix_secs();
@@ -313,7 +343,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     .collect();
                 let mut candidates = Vec::new();
 
-                for item in prepared {
+                for (idx, item) in prepared.into_iter().enumerate() {
                     let fallback_ts = item.remote.internal_date_ts.unwrap_or(fallback_now);
                     let mut header = item.parsed.to_upsert_message(
                         acc_id.clone(),
@@ -330,11 +360,21 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     if crate::core::db::messages::reconcile_move(tx, &header)? {
                         continue;
                     }
+                    // Apply crypto inspection results
+                    let (text_plain_decrypted, text_html_decrypted, crypto_scheme, is_signed, is_encrypted, signature_state, signature_summary) = crypto_results.get(idx).cloned().flatten().unwrap_or((None, None, 0, false, false, 0, String::new()));
+                    // Update header with crypto info
+                    header.crypto_scheme = crypto_scheme;
+                    header.is_signed = is_signed;
+                    header.is_encrypted = is_encrypted;
+                    header.signature_state = signature_state;
+                    header.signature_summary = signature_summary;
                     let saved = save_message_full(
                         tx,
                         &header,
                         item.parsed.text_plain.as_deref(),
                         item.parsed.text_html.as_deref(),
+                        text_plain_decrypted.as_deref(),
+                        text_html_decrypted.as_deref(),
                         &item.attachments,
                     )?;
 
@@ -413,6 +453,7 @@ pub async fn sync_account<I: ImapClient + ?Sized>(
     db: &Database,
     account_id: &str,
     imap: &mut I,
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages_per_folder: usize,
 ) -> CoreResult<AccountSyncReport> {
     let folders = sync_folders(db, account_id, imap).await?;
@@ -426,6 +467,7 @@ pub async fn sync_account<I: ImapClient + ?Sized>(
             account_id,
             &folder.id,
             imap,
+            crypto_engine.clone(),
             max_messages_per_folder,
         )
         .await?;

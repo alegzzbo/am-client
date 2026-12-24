@@ -2,8 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { hasCalendarData, readDelay, shouldOpenSeparate, undoDraft } from "./lib/reader";
+import { hasCalendarData, readDelay, undoDraft } from "./lib/reader";
 import { mailboxViews } from "./lib/mailboxView";
+import { mailApi } from "./lib/tauriApi";
 
 import type { ExecutablePaletteItem } from "./components/CommandPaletteModal";
 import { MessageListPane } from "./components/MessageListPane";
@@ -75,7 +76,6 @@ import {
 import {
   formatCommandError,
   isTauriRuntime,
-  mailApi,
   subscribeToMailEvents,
 } from "./lib/tauriApi";
 import { useMailStore, type PendingUndoSend } from "./store/useMailStore";
@@ -416,6 +416,13 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     accounts.find((a) => a.id === activeAccountId) ?? null;
   const senderId = composer?.accountId ?? activeAccountId;
   const senderAccount = accounts.find(account => account.id === senderId);
+
+  // Fetch S/MIME certificates for the sender account (for recipient encryption)
+  const smimeCertsQuery = useQuery({
+    queryKey: ["smimeCertificates", senderAccount?.id],
+    queryFn: () => mailApi.listSmimeCertificates(),
+    enabled: tauriReady && Boolean(senderAccount?.id),
+  });
 
   const foldersQuery = useQuery({
     queryKey: ["folders", activeAccountId],
@@ -1292,14 +1299,11 @@ export function App({ readerId = null }: { readerId?: string | null }) {
 
   const handleSelectMessage = useCallback(
     (messageId: string) => {
-      if (shouldOpenSeparate(readerId, Boolean(composer), messageId)) {
-        void popOut(messageId);
-        return;
-      }
-      if (readerId) return;
+      // Одиночный клик всегда открывает письмо в текущем окне (3-я колонка).
+      // Новое окно — только по двойному клику (onPopOut в MessageListPane).
       setSelectedMessage(messageId);
     },
-    [readerId, composer, popOut, setSelectedMessage],
+    [setSelectedMessage],
   );
 
   // Composer helpers
@@ -1324,6 +1328,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       html: applySignatureToDraftHtml("<p></p>", defaultSig),
       inReplyTo: null,
       references: null,
+      protection: { scheme: "none" },
     });
   }, [activeAccount, activeSignatures, openAccountModal, openComposer, showToast]);
 
@@ -1331,6 +1336,24 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     (detail: MessageDetail) => {
       if (!activeAccount) return;
       const orig = detail.header;
+
+      // Determine reply recipient: for received emails, reply to the sender.
+      // For sent emails (we are the sender), reply to the original recipient instead.
+      let replyTo = extractEmailAddress(orig.from_addr) || orig.from_addr;
+      const myEmail = activeAccount.email.toLowerCase();
+      const senderEmail = replyTo.toLowerCase();
+      if (senderEmail === myEmail && orig.to_addrs_json) {
+        try {
+          const toList = JSON.parse(orig.to_addrs_json) as Array<{ email?: string }>;
+          const firstRecipient = toList.find((a) => a.email);
+          if (firstRecipient?.email) {
+            replyTo = firstRecipient.email;
+          }
+        } catch {
+          // ignore parse errors, fall back to sender
+        }
+      }
+
       const subj = orig.subject.toLowerCase().startsWith("re:")
         ? orig.subject
         : `Re: ${orig.subject}`;
@@ -1346,13 +1369,14 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         mode: "reply",
         accountId: activeAccount.id,
         draftId: null,
-        to: extractEmailAddress(orig.from_addr) || orig.from_addr,
+        to: replyTo,
         cc: "",
         bcc: "",
         subject: subj,
         html: applySignatureToDraftHtml(quoted, defaultSig),
         inReplyTo: orig.message_id_header,
         references: refs || null,
+        protection: { scheme: "none" },
       });
     },
     [activeAccount, activeSignatures, openComposer],
@@ -1386,6 +1410,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         ),
         inReplyTo: null,
         references: null,
+        protection: { scheme: "none" },
       });
     },
     [activeAccount, activeSignatures, openComposer],
@@ -2005,6 +2030,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             <ComposerPane
               key={composerSession}
               account={senderAccount}
+              smimeCertificates={smimeCertsQuery.data ?? []}
               draft={composer}
               templates={activeTemplates}
               signatures={activeSignatures}
@@ -2062,6 +2088,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
                 ),
             )}
             allowExternalImages={allowExternalImages}
+            account={selectedDetail ? accounts.find(a => a.id === selectedDetail.header.account_id) ?? null : null}
             onToggleWatchThread={(accountId, threadId, subject, watched) =>
               toggleWatchThreadMut.mutate({
                 accountId,
@@ -2116,6 +2143,13 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             onExportEml={(id) => void handleExportEml(id)}
             onAllowImagesForMessage={allowImagesForMessage}
             onAllowImagesForSender={allowImagesForSender}
+            onDecrypt={async (messageId: string) => {
+              try {
+                await mailApi.decryptMessage(messageId);
+              } catch (err) {
+                console.error("Failed to decrypt message:", err);
+              }
+            }}
           />
         )}
       </div>
@@ -2303,6 +2337,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
                 html: applySignatureToDraftHtml("<p></p>", defaultSig),
                 inReplyTo: null,
                 references: null,
+                protection: { scheme: "none" },
               });
             }}
             onClose={closeContactsModal}

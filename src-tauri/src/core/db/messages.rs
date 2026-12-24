@@ -11,7 +11,7 @@ use crate::core::db::models::{
 use crate::core::db::now_unix_secs;
 use crate::core::error::{CoreError, CoreResult};
 
-pub(crate) const MESSAGE_COLUMNS: &str = "id, account_id, folder_id, remote_uid, message_id_header, in_reply_to, references_header, thread_id, subject, from_addr, to_addrs_json, cc_addrs_json, date_ts, snippet, is_read, is_flagged, is_pinned, snoozed_until_ts, has_attachments, raw_size";
+pub(crate) const MESSAGE_COLUMNS: &str = "id, account_id, folder_id, remote_uid, message_id_header, in_reply_to, references_header, thread_id, subject, from_addr, to_addrs_json, cc_addrs_json, date_ts, snippet, is_read, is_flagged, is_pinned, snoozed_until_ts, has_attachments, raw_size, crypto_scheme, is_signed, is_encrypted, signature_state, signature_summary";
 
 const ATTACHMENT_COLUMNS: &str =
     "id, message_id, filename, content_type, size_bytes, content_id, local_path, is_downloaded";
@@ -46,6 +46,11 @@ pub(crate) fn map_message_header(row: &Row<'_>) -> rusqlite::Result<MessageHeade
         snoozed_until_ts: row.get(17)?,
         has_attachments: row.get::<_, i64>(18)? != 0,
         raw_size: row.get(19)?,
+        crypto_scheme: row.get(20)?,
+        is_signed: row.get::<_, i64>(21)? != 0,
+        is_encrypted: row.get::<_, i64>(22)? != 0,
+        signature_state: row.get(23)?,
+        signature_summary: row.get(24)?,
     })
 }
 
@@ -178,7 +183,12 @@ pub fn upsert_message(conn: &Connection, input: &UpsertMessage) -> CoreResult<Me
                     is_pinned = ?17,
                     snoozed_until_ts = ?18,
                     has_attachments = ?19,
-                    raw_size = ?20
+                    raw_size = ?20,
+                    crypto_scheme = ?21,
+                    is_signed = ?22,
+                    is_encrypted = ?23,
+                    signature_state = ?24,
+                    signature_summary = ?25
                  WHERE id = ?1",
                 params![
                     id,
@@ -201,6 +211,11 @@ pub fn upsert_message(conn: &Connection, input: &UpsertMessage) -> CoreResult<Me
                     input.snoozed_until_ts,
                     i64::from(input.has_attachments),
                     input.raw_size,
+                    input.crypto_scheme,
+                    i64::from(input.is_signed),
+                    i64::from(input.is_encrypted),
+                    input.signature_state,
+                    input.signature_summary,
                 ],
             )?;
             (id.to_owned(), Some(old_folder_id))
@@ -215,9 +230,11 @@ pub fn upsert_message(conn: &Connection, input: &UpsertMessage) -> CoreResult<Me
                     id, account_id, folder_id, remote_uid, message_id_header, in_reply_to,
                     references_header, thread_id, subject, from_addr, to_addrs_json, cc_addrs_json,
                     date_ts, snippet, is_read, is_flagged, is_pinned, snoozed_until_ts,
-                    has_attachments, raw_size
+                    has_attachments, raw_size,
+                    crypto_scheme, is_signed, is_encrypted, signature_state, signature_summary
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24, ?25
                  )
                  ON CONFLICT(folder_id, remote_uid) DO UPDATE SET
                     account_id = excluded.account_id,
@@ -236,7 +253,12 @@ pub fn upsert_message(conn: &Connection, input: &UpsertMessage) -> CoreResult<Me
                     is_pinned = excluded.is_pinned,
                     snoozed_until_ts = excluded.snoozed_until_ts,
                     has_attachments = excluded.has_attachments,
-                    raw_size = excluded.raw_size
+                    raw_size = excluded.raw_size,
+                    crypto_scheme = excluded.crypto_scheme,
+                    is_signed = excluded.is_signed,
+                    is_encrypted = excluded.is_encrypted,
+                    signature_state = excluded.signature_state,
+                    signature_summary = excluded.signature_summary
                  RETURNING id",
                 params![
                     candidate_id,
@@ -259,6 +281,11 @@ pub fn upsert_message(conn: &Connection, input: &UpsertMessage) -> CoreResult<Me
                     input.snoozed_until_ts,
                     i64::from(input.has_attachments),
                     input.raw_size,
+                    input.crypto_scheme,
+                    i64::from(input.is_signed),
+                    i64::from(input.is_encrypted),
+                    input.signature_state,
+                    input.signature_summary,
                 ],
                 |row| row.get(0),
             )?;
@@ -280,14 +307,18 @@ pub fn upsert_message_body(
     message_id: &str,
     text_plain: Option<&str>,
     text_html_sanitized: Option<&str>,
+    text_plain_decrypted: Option<&str>,
+    text_html_decrypted: Option<&str>,
 ) -> CoreResult<MessageBody> {
     conn.execute(
-        "INSERT INTO message_bodies (message_id, text_plain, text_html_sanitized)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO message_bodies (message_id, text_plain, text_html_sanitized, text_plain_decrypted, text_html_decrypted)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(message_id) DO UPDATE SET
              text_plain = excluded.text_plain,
-             text_html_sanitized = excluded.text_html_sanitized",
-        params![message_id, text_plain, text_html_sanitized],
+             text_html_sanitized = excluded.text_html_sanitized,
+             text_plain_decrypted = excluded.text_plain_decrypted,
+             text_html_decrypted = excluded.text_html_decrypted",
+        params![message_id, text_plain, text_html_sanitized, text_plain_decrypted, text_html_decrypted],
     )?;
 
     sync_message_fts(conn, message_id)?;
@@ -296,6 +327,8 @@ pub fn upsert_message_body(
         message_id: message_id.to_owned(),
         text_plain: text_plain.map(str::to_owned),
         text_html_sanitized: text_html_sanitized.map(str::to_owned),
+        text_plain_decrypted: text_plain_decrypted.map(str::to_owned),
+        text_html_decrypted: text_html_decrypted.map(str::to_owned),
     })
 }
 
@@ -344,6 +377,8 @@ pub fn save_message_full(
     header_input: &UpsertMessage,
     text_plain: Option<&str>,
     text_html_sanitized: Option<&str>,
+    text_plain_decrypted: Option<&str>,
+    text_html_decrypted: Option<&str>,
     attachments: &[NewAttachment],
 ) -> CoreResult<MessageDetail> {
     let mut header = upsert_message(conn, header_input)?;
@@ -353,6 +388,8 @@ pub fn save_message_full(
             &header.id,
             text_plain,
             text_html_sanitized,
+            text_plain_decrypted,
+            text_html_decrypted,
         )?)
     } else {
         get_message_body(conn, &header.id)?
@@ -389,13 +426,15 @@ pub fn get_message_header(conn: &Connection, message_id: &str) -> CoreResult<Mes
 pub fn get_message_body(conn: &Connection, message_id: &str) -> CoreResult<Option<MessageBody>> {
     Ok(conn
         .query_row(
-            "SELECT message_id, text_plain, text_html_sanitized FROM message_bodies WHERE message_id = ?1",
+            "SELECT message_id, text_plain, text_html_sanitized, text_plain_decrypted, text_html_decrypted FROM message_bodies WHERE message_id = ?1",
             params![message_id],
             |row| {
                 Ok(MessageBody {
                     message_id: row.get(0)?,
                     text_plain: row.get(1)?,
                     text_html_sanitized: row.get(2)?,
+                    text_plain_decrypted: row.get(3)?,
+                    text_html_decrypted: row.get(4)?,
                 })
             },
         )

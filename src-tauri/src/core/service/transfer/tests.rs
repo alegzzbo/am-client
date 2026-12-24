@@ -41,6 +41,12 @@ fn add(
                 auth_type,
                 credential_ref: key,
                 created_at: None,
+                crypto_scheme: Some(0),
+                auto_sign: Some(false),
+                auto_encrypt: Some(false),
+                sign_cert_thumbprint: None,
+                auto_decrypt: Some(false),
+                auto_verify: Some(false),
             },
         )?;
         folders::upsert_folder(

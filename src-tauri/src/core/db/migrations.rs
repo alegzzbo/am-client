@@ -429,6 +429,39 @@ ALTER TABLE messages ADD COLUMN awaiting_move INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX idx_messages_moved ON messages(folder_id, message_id_header) WHERE awaiting_move = 1;
 "#,
     },
+    Migration {
+        version: 19,
+        name: "crypto_support",
+        sql: r#"
+-- Crypto scheme: 0=none, 1=pgp, 2=smime
+ALTER TABLE messages ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0 CHECK (crypto_scheme IN (0, 1, 2));
+ALTER TABLE messages ADD COLUMN is_signed INTEGER NOT NULL DEFAULT 0 CHECK (is_signed IN (0, 1));
+ALTER TABLE messages ADD COLUMN is_encrypted INTEGER NOT NULL DEFAULT 0 CHECK (is_encrypted IN (0, 1));
+-- Signature state: 0=not_signed, 1=unverified, 2=valid, 3=invalid
+ALTER TABLE messages ADD COLUMN signature_state INTEGER NOT NULL DEFAULT 0 CHECK (signature_state IN (0, 1, 2, 3));
+ALTER TABLE messages ADD COLUMN signature_summary TEXT NOT NULL DEFAULT '';
+
+-- Decrypted content for message bodies (S/MIME/PGP decryption)
+ALTER TABLE message_bodies ADD COLUMN text_plain_decrypted TEXT;
+ALTER TABLE message_bodies ADD COLUMN text_html_decrypted TEXT;
+
+-- Index for crypto queries
+CREATE INDEX idx_messages_crypto ON messages(crypto_scheme, is_encrypted, is_signed);
+"#,
+    },
+    Migration {
+        version: 20,
+        name: "account_crypto_settings",
+        sql: r#"
+-- Per-account crypto settings
+ALTER TABLE accounts ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0 CHECK (crypto_scheme IN (0, 1, 2));
+ALTER TABLE accounts ADD COLUMN auto_sign INTEGER NOT NULL DEFAULT 0 CHECK (auto_sign IN (0, 1));
+ALTER TABLE accounts ADD COLUMN auto_encrypt INTEGER NOT NULL DEFAULT 0 CHECK (auto_encrypt IN (0, 1));
+ALTER TABLE accounts ADD COLUMN sign_cert_thumbprint TEXT;
+ALTER TABLE accounts ADD COLUMN auto_decrypt INTEGER NOT NULL DEFAULT 1 CHECK (auto_decrypt IN (0, 1));
+ALTER TABLE accounts ADD COLUMN auto_verify INTEGER NOT NULL DEFAULT 1 CHECK (auto_verify IN (0, 1));
+"#,
+    },
 ];
 
 /// Applies any pending schema migrations inside exclusive transactions.

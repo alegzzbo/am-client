@@ -222,6 +222,11 @@ function makeMessage(overrides: Partial<MessageHeader> = {}): MessageHeader {
     snoozed_until_ts: null,
     has_attachments: false,
     raw_size: 100,
+    crypto_scheme: 0,
+    is_signed: false,
+    is_encrypted: false,
+    signature_state: 0,
+    signature_summary: "",
     ...overrides,
   };
 }

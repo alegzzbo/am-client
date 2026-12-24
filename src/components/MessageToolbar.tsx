@@ -2,7 +2,7 @@ import { useId, useRef, type ReactNode } from "react";
 import {
   CheckSquare, Clock, Download, Ellipsis, Eye, Filter, FolderInput, Forward,
   History, Mail, MailOpen, Maximize2, Paperclip, Pin, Reply, ShieldAlert,
-  Star, Trash2, Zap, type LucideIcon,
+  Star, Trash2, Unlock, Zap, type LucideIcon,
 } from "lucide-react";
 import type { ReadingPaneProps } from "./ReadingPane";
 import type { MessageDetail } from "../types/mail";
@@ -54,7 +54,7 @@ export function MessageToolbar({
   detail, folders, quickActions, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
   onSnooze, onMoveMessage, onRunQuickAction, onOpenQuickActionsManager, onPopOut,
   onDeleteMessage, onCreateFilter, onCreateTaskFromEmail, onToggleWatchThread, isThreadWatched,
-  onToggleSenderHistory, showSenderHistory, onExportEml, decoding, onDecode,
+  onToggleSenderHistory, showSenderHistory, onExportEml, decoding, onDecode, onDecrypt,
   showHtml, originalColors, toggleColors, toggleFormat,
 }: Props) {
   const { header: h, body } = detail;
@@ -73,6 +73,11 @@ export function MessageToolbar({
     <button type="button" title="Переслать как вложение (.eml)" aria-label="Переслать как вложение" onClick={() => onForward(detail,true)}>
       <Paperclip size={16}/><span className="wide-label">Как вложение</span>
     </button>
+    {detail.header.is_encrypted && (
+      <button type="button" title="Расшифровать" aria-label="Расшифровать" onClick={() => onDecrypt(detail.header.id)}>
+        <Unlock size={16}/><span className="wide-label">Расшифровать</span>
+      </button>
+    )}
     <i aria-hidden="true"/>
     <button type="button" title={readLabel} aria-label={readLabel} onClick={() => onToggleRead(h.id,!h.is_read)}>
       {h.is_read ? <Mail size={16}/> : <MailOpen size={16}/>}

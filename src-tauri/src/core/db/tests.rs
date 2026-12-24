@@ -36,6 +36,12 @@ fn sample_account(email: &str) -> NewAccount {
         auth_type: AuthType::Password,
         credential_ref: format!("am-client:{email}"),
         created_at: Some(1_700_000_000),
+        crypto_scheme: Some(0),
+        auto_sign: Some(false),
+        auto_encrypt: Some(false),
+        sign_cert_thumbprint: None,
+        auto_decrypt: Some(false),
+        auto_verify: Some(false),
     }
 }
 
@@ -74,6 +80,11 @@ fn sample_message(account_id: &str, folder_id: &str, remote_uid: Option<i64>, su
         snoozed_until_ts: None,
         has_attachments: false,
         raw_size: 1024,
+        crypto_scheme: 0,
+        is_signed: false,
+        is_encrypted: false,
+        signature_state: 0,
+        signature_summary: String::new(),
     }
 }
 
@@ -110,7 +121,7 @@ fn settings_transfer_maps_accounts_and_folders_without_credentials() {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].account_id.as_deref(), Some(account.id.as_str()));
         let input = sample_message(&account.id, &inbox.id, Some(99), "Example", 1);
-        let msg = save_message_full(tx, &input, Some("text"), None, &[])?;
+        let msg = save_message_full(tx, &input, Some("text"), None, None, None, &[])?;
         let mut similar = msg.clone();
         similar.header.from_addr = "not-ivan.petrov@company-mail.ru".into();
         assert!(!rules::evaluate_rule(&active[0], &similar)?);
@@ -136,7 +147,7 @@ fn cached_imap_folders_have_readable_distinct_labels_and_unicode_search() {
         let cached = upsert_folder(tx, &sample_folder(&acc.id, raw, raw, FolderType::Custom))?;
         assert_eq!(cached.name, "Архив");
         assert_eq!(cached.remote_name, raw);
-        save_message_full(tx, &sample_message(&acc.id, &cached.id, Some(1), "Тест", 1), None, None, &[])?;
+        save_message_full(tx, &sample_message(&acc.id, &cached.id, Some(1), "Тест", 1), None, None, None, None, &[])?;
         for query in ["in:аРхИв", "in:archive"] {
             let hits = search_messages(tx, &super::search::parse_search_query(query))?;
             assert_eq!(hits.len(), 1);
@@ -162,7 +173,7 @@ fn migrations_are_idempotent_and_persist_on_disk() {
 
     let db = Database::open(&db_path).expect("open file db");
     db.with_conn(|conn| {
-        assert_eq!(current_schema_version(conn)?, 18);
+        assert_eq!(current_schema_version(conn)?, 20);
         for table in [
             "accounts",
             "folders",
@@ -219,11 +230,11 @@ fn migrations_are_idempotent_and_persist_on_disk() {
     let db2 = Database::open(&db_path).expect("reopen file db");
     let mut conn = rusqlite::Connection::open(&db_path).expect("raw open");
     run_migrations(&mut conn).expect("idempotent rerun");
-    assert_eq!(current_schema_version(&conn).expect("version"), 18);
+    assert_eq!(current_schema_version(&conn).expect("version"), 20);
 
     db2.with_conn(|c| {
         let count: i64 = c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
-        assert_eq!(count, 18);
+        assert_eq!(count, 20);
         Ok(())
     })
     .expect("migrations count");
@@ -281,6 +292,8 @@ fn account_and_folder_crud_and_cascade_delete() {
             &sample_message(&acc.id, &inbox.id, Some(10), "Привет", 100),
             Some("Тело письма для индекса"),
             None,
+            None,
+            None,
             &[],
         )?;
 
@@ -336,6 +349,8 @@ fn messages_attachments_drafts_and_folder_unread_counts() {
             &sample_message(&acc.id, &inbox.id, Some(1), "Счет INV-2026", 1000),
             Some("Во вложении счет за март."),
             Some("<p>Во вложении счет за март.</p>"),
+            None,
+            None,
             &[att],
         )?;
         assert!(m1.header.has_attachments);
@@ -456,6 +471,8 @@ fn fts5_search_handles_cyrillic_phrases_special_chars_and_updates() {
             &msg1_in,
             Some("Добрый день! Отправляю срочный договор и финальную сверку INV-2026:01."),
             None,
+            None,
+            None,
             &[],
         )?;
 
@@ -466,6 +483,8 @@ fn fts5_search_handles_cyrillic_phrases_special_chars_and_updates() {
             tx,
             &msg2_in,
             Some("Встреча перенесена на пятницу. Венюково."),
+            None,
+            None,
             None,
             &[],
         )?;
@@ -550,7 +569,7 @@ fn fts5_search_handles_cyrillic_phrases_special_chars_and_updates() {
         assert_eq!(to_hits[0].message.id, msg1.header.id);
 
         // Updating body refreshes FTS5: old token disappears, new token becomes searchable.
-        upsert_message_body(tx, &msg2.header.id, Some("Обновленный текст про бюджет."), None)?;
+        upsert_message_body(tx, &msg2.header.id, Some("Обновленный текст про бюджет."), None, None, None)?;
         assert!(search_messages(
             tx,
             &SearchFilter {
@@ -677,6 +696,8 @@ async fn async_spawn_blocking_wrappers_work() {
                 tx,
                 &sample_message(&acc.id, &inbox.id, Some(7), "Асинхронная запись", 4000),
                 Some("Проверка spawn_blocking с FTS5."),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -812,14 +833,14 @@ fn edge_cases_fts_punctuation_and_folder_reassignment() {
 
         let mut msg_in = sample_message(&acc.id, &inbox.id, None, "Тест перемещения", 1000);
         msg_in.id = Some("edge-msg-1".to_owned());
-        let saved = save_message_full(tx, &msg_in, Some("Исходное тело"), None, &[])?;
+        let saved = save_message_full(tx, &msg_in, Some("Исходное тело"), None, None, None, &[])?;
         assert_eq!(get_folder(tx, &inbox.id)?.unread_count, 1);
         assert_eq!(get_folder(tx, &sent.id)?.unread_count, 0);
 
         // Upserting the same message ID into a different folder recalculates unread counts on both folders
         // and preserves the existing body when body arguments are None.
         msg_in.folder_id = sent.id.clone();
-        let moved = save_message_full(tx, &msg_in, None, None, &[])?;
+        let moved = save_message_full(tx, &msg_in, None, None, None, None, &[])?;
         assert_eq!(moved.header.id, saved.header.id);
         assert_eq!(moved.body.as_ref().and_then(|b| b.text_plain.as_deref()), Some("Исходное тело"));
         assert_eq!(get_folder(tx, &inbox.id)?.unread_count, 0);

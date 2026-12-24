@@ -4,8 +4,7 @@ on:
   push:
     tags: ['v*.*.*']
     branches: [main]
-    # Validate workflow changes before tagging. GitHub ignores paths for tag pushes.
-    paths: ['.github/workflows/build.yml']
+    # The README badge tracks main. Validate every push, package only version tags.
   pull_request:
     branches: [main]
   workflow_dispatch:

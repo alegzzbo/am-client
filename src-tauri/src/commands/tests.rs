@@ -162,6 +162,10 @@ impl SmtpClient for StubSmtp {
     async fn send_email(&self, _email: &OutgoingEmail) -> CoreResult<Vec<u8>> {
         Ok(b"From: a@b.com\r\nSubject: ok\r\n\r\nhi".to_vec())
     }
+
+    async fn send_email_raw(&self, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+        Ok(b"From: a@b.com\r\nSubject: ok\r\n\r\nhi".to_vec())
+    }
 }
 
 #[test]
@@ -265,6 +269,12 @@ async fn service_account_secrets_search_attachments_optimistic_actions_and_event
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("create account");
@@ -292,6 +302,12 @@ async fn service_account_secrets_search_attachments_optimistic_actions_and_event
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("update account");
@@ -370,9 +386,16 @@ async fn service_account_secrets_search_attachments_optimistic_actions_and_event
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 2048,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Просим оплатить счет-фактуру до конца недели."),
                 Some("<p>Просим оплатить счет-фактуру.</p>"),
+                None,
+                None,
                 &[NewAttachment {
                     id: None,
                     filename: "invoice_march.pdf".to_owned(),
@@ -415,8 +438,15 @@ async fn service_account_secrets_search_attachments_optimistic_actions_and_event
                     snoozed_until_ts: Some(1_000), // already due for unsnooze!
                     has_attachments: false,
                     raw_size: 512,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Текст напоминания"),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -525,6 +555,7 @@ async fn service_account_secrets_search_attachments_optimistic_actions_and_event
                 draft_message_id: None,
                 attached_message_id: None,
                 send_at_ts: Some(0), // Exercise the ready queue without the undo window.
+                protection: None,
             },
             &sink,
         )
@@ -670,6 +701,12 @@ async fn create_account_verifies_real_loopback_imap_and_smtp_connections() {
             imap_security: Some(ImapSecurity::Plain),
             smtp_security: Some(SmtpSecurity::Plain),
             verify_connection: Some(true),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("verified create_account");
@@ -702,6 +739,12 @@ async fn service_save_draft_pinned_filter_and_thread_listing() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -787,6 +830,12 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -843,8 +892,15 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size: 100,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Подписать срочно"),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -871,8 +927,15 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size: 100,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Еженедельный дайджест"),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -992,6 +1055,7 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
                 draft_message_id: None,
                 attached_message_id: None,
                 send_at_ts: Some(2_000_000_000),
+                protection: None,
             },
             &NoopEventSink,
         )
@@ -1033,6 +1097,7 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
                 draft_message_id: None,
                 attached_message_id: None,
                 send_at_ts: None,
+                protection: None,
             },
             &NoopEventSink,
         )
@@ -1080,6 +1145,12 @@ async fn templates_signatures_eml_export_and_hot_backup() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("create account");
@@ -1205,9 +1276,16 @@ async fn templates_signatures_eml_export_and_hot_backup() {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 2048,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Привет! Акт во вложении."),
                 Some("<p>Привет! <b>Акт</b> во вложении.</p>"),
+                None,
+                None,
                 &[NewAttachment {
                     id: None,
                     filename: "act.txt".to_owned(),
@@ -1312,6 +1390,12 @@ async fn all_attachments_view_and_sender_history() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -1368,8 +1452,15 @@ async fn all_attachments_view_and_sender_history() {
                 snoozed_until_ts: None,
                 has_attachments: true,
                 raw_size: 2_000_000,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
             Some("См. вложение"),
+            None,
+            None,
             None,
             &[NewAttachment {
                 id: None,
@@ -1406,8 +1497,15 @@ async fn all_attachments_view_and_sender_history() {
                 snoozed_until_ts: None,
                 has_attachments: true,
                 raw_size: 50_000,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
             Some("Отправляю скан"),
+            None,
+            None,
             None,
             &[NewAttachment {
                 id: None,
@@ -1444,8 +1542,15 @@ async fn all_attachments_view_and_sender_history() {
                 snoozed_until_ts: None,
                 has_attachments: true,
                 raw_size: 800_000,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
             Some("zip"),
+            None,
+            None,
             None,
             &[NewAttachment {
                 id: None,
@@ -1548,6 +1653,12 @@ async fn contacts_crud_history_suggestions_and_import() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -1609,8 +1720,15 @@ async fn contacts_crud_history_suggestions_and_import() {
                 snoozed_until_ts: None,
                 has_attachments: false,
                 raw_size: 400,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
             Some("Повестка"),
+            None,
+            None,
             None,
             &[],
         )?;
@@ -1675,6 +1793,12 @@ async fn calendar_ics_parser_message_invitation_and_rsvp() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -1760,8 +1884,15 @@ async fn calendar_ics_parser_message_invitation_and_rsvp() {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 1024,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Приглашаю на встречу"),
+                None,
+                None,
                 None,
                 &[NewAttachment {
                     id: None,
@@ -1853,6 +1984,12 @@ async fn tasks_and_notes_crud_and_message_link() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -1972,6 +2109,12 @@ async fn favorite_folders_and_quick_actions_macro_chain() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -2027,8 +2170,15 @@ async fn favorite_folders_and_quick_actions_macro_chain() {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size: 300,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Готово"),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -2166,6 +2316,12 @@ async fn read_receipt_header_and_watch_for_replies_priority() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -2208,8 +2364,15 @@ async fn read_receipt_header_and_watch_for_replies_priority() {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size: 256,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Согласовано"),
+                None,
+                None,
                 None,
                 &[],
             )?;
@@ -2283,6 +2446,12 @@ async fn folder_reordering_smtp_xoauth2_and_rotating_auto_backup() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -2397,6 +2566,12 @@ async fn attachments_fts_indexing_and_crypto_inspection() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("account");
@@ -2447,8 +2622,15 @@ async fn attachments_fts_indexing_and_crypto_inspection() {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 1024,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Во вложении текст"),
+                None,
+                None,
                 None,
                 &[
                     NewAttachment {
@@ -2496,8 +2678,15 @@ async fn attachments_fts_indexing_and_crypto_inspection() {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 512,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some("Патч во вложении"),
+                None,
+                None,
                 None,
                 &[NewAttachment {
                     id: None,
@@ -2534,8 +2723,15 @@ async fn attachments_fts_indexing_and_crypto_inspection() {
                     snoozed_until_ts: None,
                     has_attachments: true,
                     raw_size: 512,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 },
                 Some(""),
+                None,
+                None,
                 None,
                 &[NewAttachment {
                     id: None,
@@ -2622,6 +2818,12 @@ async fn import_eml_vcards_and_calendar_ics_roundtrip() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("acc1");
@@ -2663,6 +2865,12 @@ async fn import_eml_vcards_and_calendar_ics_roundtrip() {
             imap_security: None,
             smtp_security: None,
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("acc2");
@@ -2808,6 +3016,7 @@ async fn import_eml_vcards_and_calendar_ics_roundtrip() {
         attached_message_id: Some(imported_msg.header.id.clone()),
         draft_message_id: None,
         send_at_ts: None,
+        protection: None,
     };
     let queued = svc2.send_email(request.clone(), &NoopEventSink).await.expect("queue");
     let payload: crate::core::sync::SendEmailPayload =
@@ -3023,6 +3232,12 @@ async fn mail_service_provider_autoconfig_oauth2_loopback_and_auto_refresh() {
             imap_security: Some(ImapSecurity::Tls),
             smtp_security: Some(SmtpSecurity::Tls),
             verify_connection: Some(false),
+            crypto_scheme: Some(0),
+            auto_sign: Some(false),
+            auto_encrypt: Some(false),
+            sign_cert_thumbprint: None,
+            auto_decrypt: Some(false),
+            auto_verify: Some(false),
         })
         .await
         .expect("create oauth2 account");

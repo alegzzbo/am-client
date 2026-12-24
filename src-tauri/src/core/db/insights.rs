@@ -94,6 +94,11 @@ fn map_message_header_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageHe
         snoozed_until_ts: row.get(17)?,
         has_attachments: row.get::<_, i64>(18)? != 0,
         raw_size: row.get(19)?,
+        crypto_scheme: row.get(20)?,
+        is_signed: row.get::<_, i64>(21)? != 0,
+        is_encrypted: row.get::<_, i64>(22)? != 0,
+        signature_state: row.get(23)?,
+        signature_summary: row.get(24)?,
     })
 }
 
@@ -294,7 +299,8 @@ pub fn get_sender_history(
         "SELECT id, account_id, folder_id, remote_uid, message_id_header, in_reply_to,
                 references_header, thread_id, subject, from_addr, to_addrs_json, cc_addrs_json,
                 date_ts, snippet, is_read, is_flagged, is_pinned, snoozed_until_ts,
-                has_attachments, raw_size
+                has_attachments, raw_size, crypto_scheme, is_signed, is_encrypted,
+                signature_state, signature_summary
          FROM messages
          WHERE {}
          ORDER BY date_ts DESC, id DESC",

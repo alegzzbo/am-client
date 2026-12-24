@@ -166,3 +166,70 @@ impl CryptoProvider for PassiveCryptoProvider {
         )))
     }
 }
+
+/// Result of a signature verification operation (always available).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SignatureVerificationResult {
+    pub state: SignatureState,
+    pub signer_email: Option<String>,
+    pub signer_cert_thumbprint: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Extension trait for crypto providers that support signing/decryption.
+///
+/// Default implementations return "not supported" errors.
+/// Providers that support these operations should override the methods.
+#[async_trait]
+pub trait CryptoProviderExt: CryptoProvider {
+    /// Creates a detached signature.
+    async fn sign_detached(
+        &self,
+        scheme: CryptoScheme,
+        _data: &[u8],
+        _sender_email: &str,
+        _key_id: Option<&str>,
+    ) -> CoreResult<Vec<u8>> {
+        Err(CoreError::InvalidInput(format!("signing not supported for scheme {:?} by this provider", scheme)))
+    }
+
+    /// Decrypts data.
+    async fn decrypt(
+        &self,
+        scheme: CryptoScheme,
+        _data: &[u8],
+        _recipient_email: &str,
+    ) -> CoreResult<Vec<u8>> {
+        Err(CoreError::InvalidInput(format!("decryption not supported for scheme {:?} by this provider", scheme)))
+    }
+
+    /// Verifies a detached signature.
+    async fn verify(
+        &self,
+        scheme: CryptoScheme,
+        _data: &[u8],
+        _signature: &[u8],
+        _expected_sender: Option<&str>,
+    ) -> CoreResult<SignatureVerificationResult> {
+        Err(CoreError::InvalidInput(format!("verification not supported for scheme {:?} by this provider", scheme)))
+    }
+}
+
+/// Active crypto engine with PGP/S/MIME support (enabled via `crypto-unix` or `crypto-windows` features).
+#[cfg(feature = "crypto-unix")]
+pub mod engine;
+
+#[cfg(feature = "crypto-unix")]
+pub use engine::{CryptoEngine, EngineConfig};
+
+/// Windows-specific S/MIME engine using PowerShell and Windows Certificate Store.
+#[cfg(feature = "crypto-windows")]
+pub mod engine_windows;
+
+#[cfg(feature = "crypto-windows")]
+pub use engine_windows::{WindowsCryptoEngine, Identity, PgpIdentity};
+
+/// MIME wire format protection (sign/encrypt/verify/decrypt).
+pub mod wire;
+
+pub use wire::{ProtectionOptions, ProtectedEmail, SmimeOptions, PgpOptions, WireEngine, inspect_and_unprotect, UnprotectedEmail};

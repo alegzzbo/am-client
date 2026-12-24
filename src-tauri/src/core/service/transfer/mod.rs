@@ -219,6 +219,12 @@ impl MailService {
                     smtp_port: p.smtp_port,
                     auth_type: p.auth_type,
                     created_at: None,
+                    crypto_scheme: None,
+                    auto_sign: None,
+                    auto_encrypt: None,
+                    sign_cert_thumbprint: None,
+                    auto_decrypt: None,
+                    auto_verify: None,
                 },
                 login,
             ));

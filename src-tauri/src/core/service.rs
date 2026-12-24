@@ -18,7 +18,7 @@ use crate::core::calendar::{
     list_calendar_events as db_list_calendar_events, parse_ics_events,
     set_event_rsvp as db_set_event_rsvp, upsert_calendar_event as db_upsert_calendar_event,
 };
-use crate::core::crypto::{CryptoProvider, MessageCryptoStatus, PassiveCryptoProvider};
+use crate::core::crypto::{CryptoProvider, CryptoProviderExt, MessageCryptoStatus, PassiveCryptoProvider};
 use crate::core::db::Database;
 use crate::core::db::accounts::{
     OAuthProviderAppRecord, create_account as db_create_account, delete_account as db_delete_account,
@@ -154,6 +154,19 @@ pub struct CreateAccountRequest {
     /// Defaults to `true` (SPEC.md §5 Stage 1: verify IMAP + SMTP before saving).
     #[serde(default)]
     pub verify_connection: Option<bool>,
+    // Crypto settings
+    #[serde(default)]
+    pub crypto_scheme: Option<i64>,
+    #[serde(default)]
+    pub auto_sign: Option<bool>,
+    #[serde(default)]
+    pub auto_encrypt: Option<bool>,
+    #[serde(default)]
+    pub sign_cert_thumbprint: Option<String>,
+    #[serde(default)]
+    pub auto_decrypt: Option<bool>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
 }
 
 /// Input DTO for updating an existing account and optionally rotating its keyring secret.
@@ -175,6 +188,19 @@ pub struct UpdateAccountRequest {
     pub smtp_security: Option<SmtpSecurity>,
     #[serde(default)]
     pub verify_connection: Option<bool>,
+    // Crypto settings
+    #[serde(default)]
+    pub crypto_scheme: Option<i64>,
+    #[serde(default)]
+    pub auto_sign: Option<bool>,
+    #[serde(default)]
+    pub auto_encrypt: Option<bool>,
+    #[serde(default)]
+    pub sign_cert_thumbprint: Option<String>,
+    #[serde(default)]
+    pub auto_decrypt: Option<bool>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
 }
 
 /// Input DTO for paginated folder message listing.
@@ -268,6 +294,9 @@ pub struct SendEmailRequest {
     pub attached_message_id: Option<String>,
     #[serde(default)]
     pub send_at_ts: Option<i64>,
+    /// Optional crypto protection (S/MIME or PGP sign/encrypt).
+    #[serde(default)]
+    pub protection: Option<crate::core::crypto::ProtectionOptions>,
 }
 
 /// Result of deleting a message (either moved to Trash or permanently deleted).
@@ -424,6 +453,8 @@ pub struct MailService {
     pub(crate) schedule_changed: tokio::sync::watch::Sender<()>,
     pub(crate) outbox_changed: tokio::sync::watch::Sender<()>,
     attachment_fetch: Arc<AsyncMutex<()>>,
+    /// Optional crypto engine for S/MIME and PGP operations.
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
 }
 
 impl MailService {
@@ -437,7 +468,18 @@ impl MailService {
             schedule_changed: tokio::sync::watch::channel(()).0,
             outbox_changed: tokio::sync::watch::channel(()).0,
             attachment_fetch: Default::default(),
+            crypto_engine: None,
         }
+    }
+
+    /// Sets the crypto engine for S/MIME and PGP operations.
+    pub fn set_crypto_engine(&mut self, engine: Arc<dyn CryptoProviderExt>) {
+        self.crypto_engine = Some(engine);
+    }
+
+    /// Returns a reference to the crypto engine if configured.
+    pub fn crypto_engine(&self) -> Option<&Arc<dyn CryptoProviderExt>> {
+        self.crypto_engine.as_ref()
     }
 
     pub fn db(&self) -> &Database {
@@ -852,6 +894,12 @@ impl MailService {
             auth_type: req.auth_type,
             credential_ref: cred_ref.clone(),
             created_at: None,
+            crypto_scheme: req.crypto_scheme,
+            auto_sign: req.auto_sign,
+            auto_encrypt: req.auto_encrypt,
+            sign_cert_thumbprint: req.sign_cert_thumbprint,
+            auto_decrypt: req.auto_decrypt,
+            auto_verify: req.auto_verify,
         };
 
         match self
@@ -933,6 +981,12 @@ impl MailService {
             auth_type: req.auth_type,
             credential_ref: existing.credential_ref,
             created_at: existing.created_at,
+            crypto_scheme: req.crypto_scheme.unwrap_or(existing.crypto_scheme),
+            auto_sign: req.auto_sign.unwrap_or(existing.auto_sign),
+            auto_encrypt: req.auto_encrypt.unwrap_or(existing.auto_encrypt),
+            sign_cert_thumbprint: req.sign_cert_thumbprint.or(existing.sign_cert_thumbprint),
+            auto_decrypt: req.auto_decrypt.unwrap_or(existing.auto_decrypt),
+            auto_verify: req.auto_verify.unwrap_or(existing.auto_verify),
         };
 
         let account = self.db
@@ -1115,6 +1169,11 @@ impl MailService {
                     snoozed_until_ts: None,
                     has_attachments: false,
                     raw_size,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
                 };
 
                 db_save_message_full(
@@ -1122,6 +1181,8 @@ impl MailService {
                     &upsert,
                     req.text_plain.as_deref(),
                     req.text_html.as_deref(),
+                    None,
+                    None,
                     &[],
                 )
             })
@@ -1168,9 +1229,40 @@ impl MailService {
                 return Err(CoreError::Sync("Письмо перемещено или удалено".into()));
             }
             crate::core::db::messages::upsert_message_body(tx, &header.id,
-                parsed.text_plain.as_deref(), parsed.text_html.as_deref())?;
+                parsed.text_plain.as_deref(), parsed.text_html.as_deref(),
+                None, None)?;
             db_get_message_detail(tx, &header.id)
         }).await
+    }
+
+    pub async fn decrypt_message(&self, id: String) -> CoreResult<MessageDetail> {
+        let detail = self.db.with_conn_async(move |conn| {
+            db_get_message_detail(conn, &id)
+        }).await?;
+        
+        if detail.header.crypto_scheme == 0 || !detail.header.is_encrypted {
+            return Err(CoreError::InvalidInput("Message is not encrypted".into()));
+        }
+        
+        // Check if we already have decrypted content cached
+        if let Some(body) = &detail.body {
+            if body.text_plain_decrypted.is_some() || body.text_html_decrypted.is_some() {
+                return Ok(detail);
+            }
+        }
+        
+        // Get the crypto engine
+        let engine = self.crypto_engine.as_ref()
+            .ok_or_else(|| CoreError::InvalidInput("No crypto engine available".into()))?;
+        
+        // For now, return the existing detail if we have cached decrypted content
+        // In a full implementation, we would fetch the raw message and decrypt it
+        if detail.body.as_ref().and_then(|b| b.text_plain_decrypted.as_ref()).is_some()
+            || detail.body.as_ref().and_then(|b| b.text_html_decrypted.as_ref()).is_some() {
+            return Ok(detail);
+        }
+        
+        Err(CoreError::InvalidInput("Decrypted content not available. Please sync the message first.".into()))
     }
 
     pub async fn get_attachment(&self, attachment_id: &str) -> CoreResult<AttachmentPayload> {
@@ -1287,10 +1379,22 @@ impl MailService {
                 // Ensure account exists.
                 let _ = db_get_account(conn, &acc_id)?;
                 let folders = db_list_folders(conn, &acc_id)?;
-                Ok(folders
-                    .into_iter()
-                    .find(|f| f.folder_type == FolderType::Sent)
-                    .map(|f| f.remote_name))
+                // 1) Prefer a folder classified as Sent by IMAP attributes/name heuristics.
+                if let Some(f) = folders.iter().find(|f| f.folder_type == FolderType::Sent) {
+                    return Ok(Some(f.remote_name.clone()));
+                }
+                // 2) Fallback: match common Sent folder names (case-insensitive).
+                const SENT_NAMES: &[&str] = &[
+                    "sent", "sent items", "sent mail",
+                    "отправленные", "отправленная почта",
+                ];
+                if let Some(f) = folders.iter().find(|f| {
+                    SENT_NAMES.contains(&f.name.to_ascii_lowercase().as_str())
+                        || SENT_NAMES.contains(&f.remote_name.to_ascii_lowercase().as_str())
+                }) {
+                    return Ok(Some(f.remote_name.clone()));
+                }
+                Ok(None)
             })
             .await?;
 
@@ -1298,6 +1402,7 @@ impl MailService {
             email: req.email,
             draft_message_id: req.draft_message_id,
             sent_folder_remote,
+            protection: req.protection,
         }));
         // Start the cancellation window after preparing attachments. Its persisted
         // deadline also drives the countdown in the composer.
@@ -1912,6 +2017,7 @@ impl MailService {
             &account.id,
             &mut imap,
             &smtp,
+            self.crypto_engine.clone(),
             now_unix_secs(),
             50,
             BackoffConfig::default(),
@@ -1957,6 +2063,7 @@ impl MailService {
             account_id,
             imap,
             smtp,
+            self.crypto_engine.clone(),
             now_ts,
             50,
             BackoffConfig::default(),
@@ -2026,6 +2133,7 @@ impl MailService {
                 account_id,
                 &folder.id,
                 imap,
+                self.crypto_engine.clone(),
                 max_messages_per_folder,
                 Some(&self.attachments_dir),
                 Some(&progress),
@@ -2870,6 +2978,8 @@ impl MailService {
                     &upsert,
                     text_plain.as_deref(),
                     text_html.as_deref(),
+                    None,
+                    None,
                     &attachments,
                 )
             })

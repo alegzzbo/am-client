@@ -117,6 +117,12 @@ impl ParsedEmail {
             snoozed_until_ts: None,
             has_attachments,
             raw_size,
+            // Crypto fields (set during sync if crypto engine is available)
+            crypto_scheme: 0,
+            is_signed: false,
+            is_encrypted: false,
+            signature_state: 0,
+            signature_summary: String::new(),
         })
     }
 

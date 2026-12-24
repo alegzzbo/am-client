@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { CopyAttachment } from "./CopyAttachment";
 import { MessageToolbar } from "./MessageToolbar";
 import {
   Calendar, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Download, ExternalLink,
   HelpCircle, Layers, Lock, Mail, MapPin, Paperclip, Plus, ShieldCheck, Tag as TagIcon, X,
+  Unlock,
 } from "lucide-react";
+import { mailApi } from "../lib/tauriApi";
 
 import { formatEventDateTimeRange } from "../lib/calendarUtils";
 
@@ -16,6 +18,7 @@ import {
   parseAddressJson,
 } from "../lib/searchUtils";
 import type {
+  Account,
   AllAttachmentItem,
   Attachment,
   Folder,
@@ -53,6 +56,7 @@ export interface ReadingPaneProps {
   showSenderHistory: boolean;
   isThreadWatched: boolean;
   allowExternalImages: boolean;
+  account: Account | null;
   onToggleWatchThread: (
     accountId: string,
     threadId: string,
@@ -81,12 +85,13 @@ export interface ReadingPaneProps {
   onExportEml: (messageId: string) => void;
   onAllowImagesForMessage: (messageId: string) => void;
   onAllowImagesForSender: (senderEmail: string) => void;
+  onDecrypt: (messageId: string) => Promise<void>;
 }
 
 export function ReadingPane(props: ReadingPaneProps) {
   const {
     detail, isLoading, allTags, messageTags, highlightTerms, threadMessages, threadMode, icsInvites,
-    cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages,
+    cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages, account,
     onToggleSenderHistory, onSelectMessage, onDownloadHistoryAttachment, onRespondIcsInvite,
     onAddTag, onRemoveTag, onOpenAttachment, onSaveAttachment, onAllowImagesForMessage, onAllowImagesForSender,
   } = props;
@@ -94,6 +99,9 @@ export function ReadingPane(props: ReadingPaneProps) {
   const [originalColorsId, setOriginalColorsId] = useState<string | null>(null);
   const [showTagMenu, setShowTagMenu] = useState(false);
   const [customTagInput, setCustomTagInput] = useState("");
+  const [decryptedBody, setDecryptedBody] = useState<{ text_plain?: string; text_html?: string } | null>(null);
+  const [isDecrypting, setIsDecrypting] = useState(false);
+  const [decryptError, setDecryptError] = useState<string | null>(null);
 
   if (isLoading) {
     return (
@@ -121,19 +129,72 @@ export function ReadingPane(props: ReadingPaneProps) {
   const senderEmail = extractEmailAddress(header.from_addr);
   const toList = parseAddressJson(header.to_addrs_json);
   const ccList = parseAddressJson(header.cc_addrs_json);
-  const hasHtml = Boolean(body?.text_html_sanitized?.trim());
-  const hasPlain = Boolean(body?.text_plain?.trim());
+  const decryptedHtml = decryptedBody?.text_html ?? body?.text_html_sanitized;
+  const decryptedPlain = decryptedBody?.text_plain ?? body?.text_plain;
+  const hasHtml = Boolean(decryptedHtml?.trim());
+  const hasPlain = Boolean(decryptedPlain?.trim());
   const showHtml = hasHtml && (!preferPlain || !hasPlain);
   const originalColors = originalColorsId === header.id;
 
   const position = threadMessages.findIndex(message => message.id === header.id);
+
+  const handleDecrypt = useCallback(async () => {
+    if (!detail) return;
+    setIsDecrypting(true);
+    setDecryptError(null);
+    try {
+      const decrypted = await mailApi.decryptMessage(header.id);
+      const plainDecrypted = decrypted.body?.text_plain_decrypted ?? undefined;
+      const htmlDecrypted = decrypted.body?.text_html_decrypted ?? undefined;
+      if (plainDecrypted || htmlDecrypted) {
+        setDecryptedBody({
+          text_plain: plainDecrypted,
+          text_html: htmlDecrypted,
+        });
+      }
+    } catch (err) {
+      setDecryptError("Не удалось расшифровать письмо: " + String(err));
+    } finally {
+      setIsDecrypting(false);
+    }
+  }, [header.id]);
+
+  // Auto-decrypt when message loads if auto_decrypt is enabled
+  useEffect(() => {
+    if (detail && cryptoStatus?.is_encrypted && account?.auto_decrypt && !decryptedBody) {
+      handleDecrypt();
+    }
+  }, [detail, cryptoStatus?.is_encrypted, account?.auto_decrypt, decryptedBody, handleDecrypt]);
+
+  if (isLoading) {
+    return (
+      <main className="flex flex-1 items-center justify-center bg-slate-950 text-xs text-slate-400">
+        Загрузка письма...
+      </main>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <main className="flex flex-1 flex-col items-center justify-center gap-2 bg-slate-950 p-6 text-center text-slate-500">
+        <Mail className="h-10 w-10 text-slate-700" aria-hidden="true" />
+        <p className="text-sm font-medium text-slate-400">
+          Выберите письмо для просмотра
+        </p>
+        <p className="text-xs text-slate-500">
+          Горячие клавиши: J/K — навигация · R — ответить · F — переслать · Delete — удалить · Ctrl+N — новое
+        </p>
+      </main>
+    );
+  }
 
   return (
     <main className="mail-reader flex min-w-0 flex-1 flex-col bg-slate-950">
       <MessageToolbar key={header.id} {...props} detail={detail} showHtml={showHtml}
         originalColors={originalColors}
         toggleColors={() => setOriginalColorsId(originalColors ? null : header.id)}
-        toggleFormat={() => setPreferPlain(showHtml)} />
+        toggleFormat={() => setPreferPlain(showHtml)}
+        onDecrypt={handleDecrypt} />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <article key={header.id} className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
@@ -340,7 +401,36 @@ export function ReadingPane(props: ReadingPaneProps) {
             <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300">
               {cryptoStatus.scheme === "pgp" ? "OpenPGP" : "S/MIME"}
             </span>
+            {cryptoStatus.is_signed && (
+              <>
+                <span className={`rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 ${
+                  cryptoStatus.signature_state === "valid" ? "text-emerald-200" :
+                  cryptoStatus.signature_state === "invalid" ? "text-rose-200" :
+                  "text-amber-200"
+                }`}>
+                  {cryptoStatus.signature_state === "valid" ? "✓ Подпись верна" :
+                  cryptoStatus.signature_state === "invalid" ? "✗ Подпись недействительна" :
+                  cryptoStatus.signature_state === "unverified" ? "? Подпись не проверена" :
+                  "—"}
+                </span>
+              </>
+            )}
             <span className="text-emerald-200">{cryptoStatus.summary}</span>
+            {cryptoStatus.is_encrypted && (
+              <button
+                type="button"
+                onClick={handleDecrypt}
+                disabled={isDecrypting}
+                className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-emerald-600/20 px-2 py-1 text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                aria-label={isDecrypting ? "Расшифровка..." : "Расшифровать письмо"}
+              >
+                <Unlock className="h-3 w-3" aria-hidden="true" />
+                <span className="text-[11px] font-medium">{isDecrypting ? "Расшифровка..." : "Расшифровать"}</span>
+              </button>
+            )}
+            {decryptError && (
+              <span className="text-rose-200 text-xs">{decryptError}</span>
+            )}
           </section>
         )}
 
@@ -455,22 +545,22 @@ export function ReadingPane(props: ReadingPaneProps) {
         )}
 
         {/* Message Body */}
-        {showHtml && body?.text_html_sanitized ? (
+        {showHtml && decryptedHtml ? (
           <SafeHtmlFrame
             attachments={attachments}
             messageId={header.id}
             senderEmail={senderEmail}
-            html={body.text_html_sanitized}
+            html={decryptedHtml}
             originalColors={originalColors}
             allowExternalImages={allowExternalImages}
             highlightTerms={highlightTerms}
             onAllowForMessage={() => onAllowImagesForMessage(header.id)}
             onAllowForSender={() => onAllowImagesForSender(senderEmail)}
           />
-        ) : hasPlain && body?.text_plain ? (
+        ) : hasPlain && decryptedPlain ? (
           <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-4">
             <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
-              <HighlightText text={body.text_plain} terms={highlightTerms} />
+              <HighlightText text={decryptedPlain} terms={highlightTerms} />
             </pre>
           </div>
         ) : (

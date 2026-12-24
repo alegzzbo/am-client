@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::time::{timeout, Duration};
 use tracing::{debug, warn};
 
+use crate::core::crypto::{CryptoProviderExt, WireEngine};
 use crate::core::db::Database;
 use crate::core::db::messages::delete_message;
 use crate::core::db::models::SyncStatus;
@@ -57,6 +59,7 @@ pub async fn process_account_queue_once<I, S>(
     account_id: &str,
     imap: &mut I,
     smtp: &S,
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     now_ts: i64,
     batch_size: usize,
     backoff: BackoffConfig,
@@ -100,9 +103,9 @@ where
         // Never time out the entire send-and-file operation as one unit. After SMTP
         // acceptance the only outstanding work is filing a copy and deleting the draft.
         let exec_result = if matches!(action, SyncAction::SendEmail(_)) {
-            execute_action(db, imap, smtp, action).await
+            execute_action(db, imap, smtp, crypto_engine.clone(), action).await
         } else {
-            match timeout(Duration::from_secs(45), execute_action(db, imap, smtp, action)).await {
+            match timeout(Duration::from_secs(45), execute_action(db, imap, smtp, crypto_engine.clone(), action)).await {
                 Ok(result) => result,
                 Err(_) => {
                     let err = CoreError::Imap("Сервер не ответил при обработке очереди".into());
@@ -185,6 +188,7 @@ async fn execute_action<I, S>(
     db: &Database,
     imap: &mut I,
     smtp: &S,
+    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     action: SyncAction,
 ) -> CoreResult<()>
 where
@@ -193,11 +197,35 @@ where
 {
     match action {
         SyncAction::SendEmail(payload) => {
-            let formatted_rfc822 = timeout(Duration::from_secs(90), smtp.send_email(&payload.email))
+            // Determine sender email from the From address
+            let sender_email = payload.email.from.trim().to_string();
+            
+            // Protect the email if crypto is requested
+            let (formatted_rfc822, protected) = if let Some(ref protection) = payload.protection {
+                // Crypto protection requested
+                if let Some(ref engine) = crypto_engine {
+                    let wire = WireEngine::new(engine.clone());
+                    let protected_email = wire.protect(&payload.email, &sender_email, protection.clone()).await
+                        .map_err(|e| CoreError::Sync(e.to_string()))?;
+                    (protected_email.rfc822_bytes, true)
+                } else {
+                    // No crypto engine available, fall back to plain
+                    let message = crate::core::smtp::build_lettre_message(&payload.email)?;
+                    (message.formatted(), false)
+                }
+            } else {
+                // No protection requested
+                let message = crate::core::smtp::build_lettre_message(&payload.email)?;
+                (message.formatted(), false)
+            };
+
+            let mut copy_error = None;
+
+            // Send via SMTP
+            timeout(Duration::from_secs(90), smtp.send_email_raw(&formatted_rfc822))
                 .await.map_err(|_| CoreError::DeliveryUnknown(
                     "SMTP не подтвердил отправку. Проверьте доставку перед повторной отправкой.".into()
                 ))??;
-            let mut copy_error = None;
 
             // SMTP has already delivered the email; post-send housekeeping must not trigger
             // duplicate SMTP retries if APPEND or local draft cleanup fails.
@@ -207,6 +235,7 @@ where
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                // Use the same formatted bytes (protected or plain) for Sent folder
                 let append = imap.append_message(sent_folder, Some(r"(\Seen)"), &formatted_rfc822);
                 match timeout(Duration::from_secs(30), append).await {
                     Ok(Ok(())) => {}

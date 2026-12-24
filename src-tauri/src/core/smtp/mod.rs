@@ -83,7 +83,7 @@ pub struct OutgoingAttachment {
 }
 
 /// Owned outgoing email payload serializable into `sync_queue.payload_json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OutgoingEmail {
     pub from: String,
     pub to: Vec<String>,
@@ -133,6 +133,8 @@ pub trait SmtpClient: Send + Sync {
     async fn test_connection(&self) -> CoreResult<()>;
     /// Sends an email and returns its formatted RFC 5322 bytes (useful for IMAP `APPEND` to Sent).
     async fn send_email(&self, email: &OutgoingEmail) -> CoreResult<Vec<u8>>;
+    /// Sends pre-formatted RFC 5322 bytes (for crypto-protected messages).
+    async fn send_email_raw(&self, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>>;
 }
 
 pub(crate) fn file_part(
@@ -177,6 +179,34 @@ pub(crate) fn file_part(
     Ok(file.body(data.to_vec(), ContentType::parse(mime).unwrap_or(generic)))
 }
 
+/// Cleans a raw address string for lettre's Mailbox parser.
+///
+/// Handles:
+/// - Quoted emails: `'user@host'` or `"user@host"` → `user@host`
+/// - Display name format: `Name <user@host>` → `user@host`
+/// - Bare email: `user@host` → `user@host`
+fn clean_address(raw: &str) -> String {
+    let s = raw.trim();
+
+    // Extract content inside <...> if present (e.g. "Name <user@host>" or "user@host <user@host>")
+    if let Some(start) = s.find('<') {
+        if let Some(end) = s[start + 1..].find('>') {
+            return s[start + 1..start + 1 + end].trim().to_string();
+        }
+    }
+
+    // Strip surrounding quotes (single or double)
+    let s = s.trim_matches(|c| c == '\'' || c == '"' || c == '‘' || c == '’' || c == '"' || c == '"');
+
+    // If it still contains spaces, take the last token (likely the email)
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if let Some(last) = parts.last() {
+        last.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Builds a `lettre::Message` from an owned [`OutgoingEmail`].
 pub fn build_lettre_message(email: &OutgoingEmail) -> CoreResult<Message> {
     if email.to.is_empty() && email.cc.is_empty() && email.bcc.is_empty() {
@@ -185,39 +215,39 @@ pub fn build_lettre_message(email: &OutgoingEmail) -> CoreResult<Message> {
         ));
     }
 
-    let from_mb: Mailbox = email
-        .from
-        .trim()
+    let from_clean = clean_address(&email.from);
+    let from_mb: Mailbox = from_clean
         .parse()
-        .map_err(|err| CoreError::InvalidInput(format!("invalid From address '{}': {err}", email.from)))?;
+        .map_err(|err| CoreError::InvalidInput(format!("invalid From address '{}': {err}", from_clean)))?;
 
     let mut builder = Message::builder().from(from_mb).subject(&email.subject);
 
     for addr in &email.to {
-        let mb: Mailbox = addr
-            .trim()
+        let clean = clean_address(addr);
+        let mb: Mailbox = clean
             .parse()
-            .map_err(|err| CoreError::InvalidInput(format!("invalid To address '{addr}': {err}")))?;
+            .map_err(|err| CoreError::InvalidInput(format!("invalid To address '{addr}' -> '{clean}': {err}")))?;
         builder = builder.to(mb);
     }
     for addr in &email.cc {
-        let mb: Mailbox = addr
-            .trim()
+        let clean = clean_address(addr);
+        let mb: Mailbox = clean
             .parse()
-            .map_err(|err| CoreError::InvalidInput(format!("invalid Cc address '{addr}': {err}")))?;
+            .map_err(|err| CoreError::InvalidInput(format!("invalid Cc address '{addr}' -> '{clean}': {err}")))?;
         builder = builder.cc(mb);
     }
     for addr in &email.bcc {
-        let mb: Mailbox = addr
-            .trim()
+        let clean = clean_address(addr);
+        let mb: Mailbox = clean
             .parse()
-            .map_err(|err| CoreError::InvalidInput(format!("invalid Bcc address '{addr}': {err}")))?;
+            .map_err(|err| CoreError::InvalidInput(format!("invalid Bcc address '{addr}' -> '{clean}': {err}")))?;
         builder = builder.bcc(mb);
     }
     if let Some(reply_to) = email.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let mb: Mailbox = reply_to
+        let clean = clean_address(reply_to);
+        let mb: Mailbox = clean
             .parse()
-            .map_err(|err| CoreError::InvalidInput(format!("invalid Reply-To '{reply_to}': {err}")))?;
+            .map_err(|err| CoreError::InvalidInput(format!("invalid Reply-To '{reply_to}' -> '{clean}': {err}")))?;
         builder = builder.reply_to(mb);
     }
     if let Some(in_reply_to) = email
@@ -389,5 +419,65 @@ impl SmtpClient for LettreSmtpClient {
             })?;
         debug!(code = ?response.code(), "SMTP message accepted");
         Ok(formatted)
+    }
+
+    async fn send_email_raw(&self, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+        // Parse envelope (sender/recipients) from raw message using mail_parser
+        let parsed = mail_parser::MessageParser::default()
+            .parse(rfc822_bytes)
+            .ok_or_else(|| CoreError::Smtp("Failed to parse raw message for envelope".into()))?;
+        
+        // Extract sender - need to match Address::Mailbox variant
+        let from: String = parsed.from()
+            .and_then(|addrs| addrs.iter().next())
+            .and_then(|a| match a {
+                mail_parser::Address::Mailbox(mb) => mb.address(),
+                mail_parser::Address::Group(_) => None,
+            })
+            .map(|s| s.to_string())
+            .ok_or_else(|| CoreError::Smtp("No sender address in raw message".into()))?;
+        
+        // Extract recipients (to, cc, bcc)
+        let mut recipients = Vec::new();
+        for list in [parsed.to(), parsed.cc(), parsed.bcc()] {
+            if let Some(addrs) = list {
+                for addr in addrs.iter() {
+                    if let mail_parser::Address::Mailbox(mb) = addr {
+                        if let Some(a) = mb.address() {
+                            recipients.push(a.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        
+        if recipients.is_empty() {
+            return Err(CoreError::Smtp("No recipients in raw message".into()));
+        }
+        
+        // Build envelope
+        let sender_addr: lettre::address::Address = from.parse()
+            .map_err(|e| CoreError::Smtp(format!("Invalid sender: {e}")))?;
+        let recip_addrs: Vec<lettre::address::Address> = recipients.iter()
+            .map(|r| r.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Smtp(format!("Invalid recipient: {e}")))?;
+        let envelope = lettre::address::Envelope::new(Some(sender_addr), recip_addrs)
+            .map_err(|e| CoreError::Smtp(format!("Invalid envelope: {e}")))?;
+        
+        // Send using send_raw with envelope
+        let response = self
+            .transport
+            .send_raw(&envelope, rfc822_bytes)
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    CoreError::DeliveryUnknown("SMTP не подтвердил отправку. Проверьте доставку перед повторной отправкой.".into())
+                } else {
+                    CoreError::Smtp(format!("SMTP send failed: {err}"))
+                }
+            })?;
+        debug!(code = ?response.code(), "SMTP message accepted (raw)");
+        Ok(rfc822_bytes.to_vec())
     }
 }

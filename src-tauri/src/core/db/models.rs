@@ -52,6 +52,13 @@ pub struct Account {
     pub auth_type: AuthType,
     pub credential_ref: String,
     pub created_at: i64,
+    // Crypto settings
+    pub crypto_scheme: i64,          // 0=none, 1=pgp, 2=smime
+    pub auto_sign: bool,
+    pub auto_encrypt: bool,
+    pub sign_cert_thumbprint: Option<String>,
+    pub auto_decrypt: bool,
+    pub auto_verify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +73,13 @@ pub struct NewAccount {
     pub auth_type: AuthType,
     pub credential_ref: String,
     pub created_at: Option<i64>,
+    // Crypto settings
+    pub crypto_scheme: Option<i64>,
+    pub auto_sign: Option<bool>,
+    pub auto_encrypt: Option<bool>,
+    pub sign_cert_thumbprint: Option<String>,
+    pub auto_decrypt: Option<bool>,
+    pub auto_verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +158,7 @@ pub struct NewFolder {
     pub last_synced_uid: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MessageHeader {
     pub id: String,
     pub account_id: String,
@@ -166,9 +180,15 @@ pub struct MessageHeader {
     pub snoozed_until_ts: Option<i64>,
     pub has_attachments: bool,
     pub raw_size: i64,
+    // Crypto fields
+    pub crypto_scheme: i64,
+    pub is_signed: bool,
+    pub is_encrypted: bool,
+    pub signature_state: i64,
+    pub signature_summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UpsertMessage {
     pub id: Option<String>,
     pub account_id: String,
@@ -190,6 +210,12 @@ pub struct UpsertMessage {
     pub snoozed_until_ts: Option<i64>,
     pub has_attachments: bool,
     pub raw_size: i64,
+    // Crypto fields
+    pub crypto_scheme: i64,
+    pub is_signed: bool,
+    pub is_encrypted: bool,
+    pub signature_state: i64,
+    pub signature_summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +223,9 @@ pub struct MessageBody {
     pub message_id: String,
     pub text_plain: Option<String>,
     pub text_html_sanitized: Option<String>,
+    // Decrypted content (for S/MIME/PGP decryption)
+    pub text_plain_decrypted: Option<String>,
+    pub text_html_decrypted: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

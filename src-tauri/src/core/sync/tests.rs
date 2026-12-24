@@ -22,6 +22,7 @@ use crate::core::imap::{
     RemoteMessage, classify_folder, format_uid_set,
 };
 use crate::core::mime::parse_eml;
+use lettre::Message as LettreMessage;
 use crate::core::smtp::{
     LettreSmtpClient, OutgoingAttachment, OutgoingEmail, SmtpClient, SmtpConfig, SmtpSecurity,
     build_lettre_message,
@@ -197,6 +198,7 @@ impl ImapClient for MockImapClient {
 #[derive(Default)]
 struct MockSmtpClient {
     sent: Mutex<Vec<OutgoingEmail>>,
+    raw_sent: Mutex<usize>,
     fail_remaining: Mutex<usize>,
 }
 
@@ -204,12 +206,14 @@ impl MockSmtpClient {
     fn failing(times: usize) -> Self {
         Self {
             sent: Mutex::new(Vec::new()),
+            raw_sent: Mutex::new(0),
             fail_remaining: Mutex::new(times),
         }
     }
 
     fn sent_count(&self) -> usize {
         self.sent.lock().expect("lock").len()
+            + *self.raw_sent.lock().expect("lock")
     }
 }
 
@@ -232,6 +236,18 @@ impl SmtpClient for MockSmtpClient {
         self.sent.lock().expect("lock").push(email.clone());
         Ok(formatted)
     }
+
+    async fn send_email_raw(&self, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+        {
+            let mut rem = self.fail_remaining.lock().expect("lock");
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(CoreError::Smtp("simulated SMTP temporary 451 error".into()));
+            }
+        }
+        *self.raw_sent.lock().expect("lock") += 1;
+        Ok(Vec::new())
+    }
 }
 
 fn sample_send() -> SyncAction {
@@ -252,6 +268,7 @@ fn sample_send() -> SyncAction {
         },
         draft_message_id: None,
         sent_folder_remote: Some("Sent".into()),
+        protection: None,
     }))
 }
 
@@ -265,15 +282,15 @@ async fn stalled_append_does_not_block_sync_or_resend_accepted_mail() {
     let mut other = MockImapClient { stall_append: true, ..Default::default() };
     let policy = BackoffConfig::default();
     let (a, b) = tokio::join!(
-        process_account_queue_once(&db, &account, &mut imap, &smtp, 123, 10, policy),
-        process_account_queue_once(&db, &account, &mut other, &smtp, 123, 10, policy),
+        process_account_queue_once(&db, &account, &mut imap, &smtp, None, 123, 10, policy),
+        process_account_queue_once(&db, &account, &mut other, &smtp, None, 123, 10, policy),
     );
     assert!(matches!((&a, &b),
         (Err(CoreError::SentCopy(_)), Ok(_)) | (Ok(_), Err(CoreError::SentCopy(_)))
     ));
     assert_eq!(db.with_conn(|c| get_sync_item(c, &item.id)).expect("sent").status, SyncStatus::Completed);
     imap.stall_append = false;
-    let retry = process_account_queue_once(&db, &account, &mut imap, &smtp, 999, 10, policy)
+    let retry = process_account_queue_once(&db, &account, &mut imap, &smtp, None, 999, 10, policy)
         .await.expect("next sync");
     assert_eq!(retry.picked_up, 0);
     assert_eq!(smtp.sent_count(), 1);
@@ -294,6 +311,12 @@ fn create_test_account(db: &Database, email: &str) -> String {
                 auth_type: AuthType::Password,
                 credential_ref: format!("am-client:{email}"),
                 created_at: Some(1_700_000_000),
+                crypto_scheme: Some(0),
+                auto_sign: Some(false),
+                auto_encrypt: Some(false),
+                sign_cert_thumbprint: None,
+                auto_decrypt: Some(false),
+                auto_verify: Some(false),
             },
         )?;
         Ok(acc.id)
@@ -455,7 +478,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
         },
     );
 
-    let report = sync_account(&db, &account_id, &mut mock_imap, 500)
+    let report = sync_account(&db, &account_id, &mut mock_imap, None, 500)
         .await
         .expect("initial sync");
     assert_eq!(report.synced_folders, 2);
@@ -473,7 +496,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
     assert_eq!(inbox.uid_validity, Some(1001));
     assert_eq!(inbox.unread_count, 1);
 
-    let unchanged = sync_account(&db, &account_id, &mut mock_imap, 500)
+    let unchanged = sync_account(&db, &account_id, &mut mock_imap, None, 500)
         .await
         .expect("repeat sync");
     assert_eq!(unchanged.total_fetched_messages, 0);
@@ -528,7 +551,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
                 raw_rfc822: eml2,
             },
         );
-    let inc = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 500)
+    let inc = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 500)
         .await
         .expect("incremental sync");
     assert!(!inc.uid_validity_reset);
@@ -539,7 +562,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
     let mail = &mut mock_imap.mailboxes.get_mut("INBOX").expect("inbox").messages;
     mail.get_mut(&10).expect("ten").is_read = true;
     mail.get_mut(&15).expect("fifteen").is_read = false;
-    let flags = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 2)
+    let flags = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 2)
         .await.expect("flag sync");
     assert_eq!(flags.fetched_messages, 0);
     assert!(db.with_conn(|c| get_message_detail(c, &detail.header.id)).expect("flag").header.is_read);
@@ -550,7 +573,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
     old.uid = 4;
     old.raw_rfc822 = sample_eml_bytes("Архив", "Венюково", false);
     mail.insert(4, old);
-    let expanded = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 3)
+    let expanded = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 3)
         .await.expect("increase history");
     assert_eq!(expanded.last_synced_uid, 15);
     assert_eq!(expanded.fetched_messages, 1);
@@ -562,18 +585,18 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
         old.raw_rfc822 = sample_eml_bytes(&format!("Older-{uid}"), "Архив", false);
         mail.insert(uid, old);
     }
-    let all = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, usize::MAX)
+    let all = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, usize::MAX)
         .await.expect("all messages");
     assert_eq!(all.fetched_messages, 3);
     assert_eq!(all.last_synced_uid, 15);
     assert!(all.notification_candidates.is_empty());
-    let repeat = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, usize::MAX)
+    let repeat = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, usize::MAX)
         .await.expect("repeat full history");
     assert_eq!(repeat.fetched_messages, 0);
 
     // Outlook moved an unread message. A smaller page must not evict other cached rows.
     mock_imap.mailboxes.get_mut("INBOX").unwrap().messages.remove(&15);
-    sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 2).await.unwrap();
+    sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 2).await.unwrap();
     let kept = db.with_conn(|c| list_messages(c, &inbox.id, &MessageListFilter::default())).unwrap();
     assert_eq!(kept.len(), 5);
     assert!(kept.iter().all(|m| m.remote_uid != Some(15)));
@@ -604,6 +627,11 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
                 snoozed_until_ts: None,
                 has_attachments: false,
                 raw_size: 10,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
         )?;
         Ok(())
@@ -629,7 +657,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
     );
     mock_imap.mailboxes.insert("INBOX".to_owned(), reset_mb);
 
-    let reset_report = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 500)
+    let reset_report = sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 500)
         .await
         .expect("uidvalidity reset sync");
     assert!(reset_report.uid_validity_reset);
@@ -650,7 +678,7 @@ async fn sync_engine_fetches_incrementally_indexes_fts5_and_handles_uid_validity
         Some(9999)
     );
     mock_imap.mailboxes.get_mut("INBOX").unwrap().messages.clear();
-    sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, 500).await.unwrap();
+    sync_folder_messages(&db, &account_id, &inbox.id, &mut mock_imap, None, 500).await.unwrap();
     let kept = db.with_conn(|c| list_messages(c, &inbox.id, &MessageListFilter::default())).unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].id, "local-draft-1");
@@ -708,6 +736,11 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
                 snoozed_until_ts: None,
                 has_attachments: false,
                 raw_size: 20,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
         )?;
         Ok(())
@@ -734,6 +767,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
             },
             draft_message_id: Some("draft-to-send".to_owned()),
             sent_folder_remote: Some("Sent".to_owned()),
+            protection: None,
         })),
         None,
     )
@@ -833,10 +867,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp,
-        1000,
-        20,
-        backoff,
+        &mock_smtp, None, 1000, 20, backoff,
     )
     .await
     .expect("run 1");
@@ -864,10 +895,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp,
-        1005,
-        20,
-        backoff,
+        &mock_smtp, None, 1005, 20, backoff,
     )
     .await
     .expect("run early");
@@ -878,10 +906,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp,
-        1010,
-        20,
-        backoff,
+        &mock_smtp, None, 1010, 20, backoff,
     )
     .await
     .expect("run 2");
@@ -926,10 +951,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp,
-        2000,
-        10,
-        backoff,
+        &mock_smtp, None, 2000, 10, backoff,
     )
     .await
     .expect("fail 1");
@@ -939,10 +961,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &mut mock_imap,
-        &mock_smtp,
-        2010,
-        10,
-        backoff,
+        &mock_smtp, None, 2010, 10, backoff,
     )
     .await
     .expect("fail 2");
@@ -1104,7 +1123,7 @@ async fn real_async_imap_client_talks_to_local_loopback_imap_server() {
     let db = Database::open_in_memory().expect("db");
     let account_id = create_test_account(&db, "user@local.test");
 
-    let report = sync_account(&db, &account_id, &mut client, 1)
+    let report = sync_account(&db, &account_id, &mut client, None, 1)
         .await
         .expect("sync over real imap");
     assert_eq!(report.synced_folders, 2);
@@ -1121,7 +1140,7 @@ async fn real_async_imap_client_talks_to_local_loopback_imap_server() {
     let inbox = folders.iter().find(|f| f.remote_name == "INBOX").unwrap();
     let cached = || db.with_conn(|c| list_messages(c, &inbox.id, &MessageListFilter::default())).unwrap();
     assert!(!cached()[0].is_read);
-    sync_folder_messages(&db, &account_id, &inbox.id, &mut client, 1).await.unwrap();
+    sync_folder_messages(&db, &account_id, &inbox.id, &mut client, None, 1).await.unwrap();
     assert!(cached()[0].is_read);
     let hits = db.with_conn(|c| search_messages(c, &SearchFilter {
         query: "протоколу".to_owned(), ..Default::default()
@@ -1130,12 +1149,12 @@ async fn real_async_imap_client_talks_to_local_loopback_imap_server() {
     assert_eq!(hits[0].message.subject, "Проверка IMAP");
     assert!(hits[0].message.is_flagged);
     // Messages marked \Deleted can still be counted by SELECT until EXPUNGE.
-    sync_folder_messages(&db, &account_id, &inbox.id, &mut client, 1).await.unwrap();
+    sync_folder_messages(&db, &account_id, &inbox.id, &mut client, None, 1).await.unwrap();
     assert!(cached().is_empty());
 
     let delivery = enqueue_action(&db, &account_id, &sample_send(), None).await.expect("enqueue");
     let smtp = MockSmtpClient::default();
-    let sent = process_account_queue_once(&db, &account_id, &mut client, &smtp, 123, 10, BackoffConfig::default())
+    let sent = process_account_queue_once(&db, &account_id, &mut client, &smtp, None, 123, 10, BackoffConfig::default())
         .await.expect("append to sent");
     assert_eq!(sent.completed, 1);
     assert_eq!(db.with_conn(|c| get_sync_item(c, &delivery.id)).expect("sent").status, SyncStatus::Completed);
@@ -1265,6 +1284,7 @@ async fn real_lettre_smtp_client_sends_to_local_loopback_smtp_server() {
             },
             draft_message_id: None,
             sent_folder_remote: None,
+            protection: None,
         })),
         None,
     )
@@ -1277,6 +1297,7 @@ async fn real_lettre_smtp_client_sends_to_local_loopback_smtp_server() {
         &account_id,
         &mut mock_imap,
         &smtp,
+        None,
         1_700_000_000,
         10,
         BackoffConfig::default(),
@@ -1473,6 +1494,11 @@ async fn background_maintenance_tick_wakes_snoozed_detects_queue_and_reports_unr
                 snoozed_until_ts: Some(1500),
                 has_attachments: false,
                 raw_size: 100,
+                    crypto_scheme: 0,
+                    is_signed: false,
+                    is_encrypted: false,
+                    signature_state: 0,
+                    signature_summary: String::new(),
             },
         )?;
         Ok(())
