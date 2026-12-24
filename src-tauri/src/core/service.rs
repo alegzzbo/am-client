@@ -1252,7 +1252,7 @@ impl MailService {
         }
         
         // Get the crypto engine
-        let engine = self.crypto_engine.as_ref()
+        let _engine = self.crypto_engine.as_ref()
             .ok_or_else(|| CoreError::InvalidInput("No crypto engine available".into()))?;
         
         // For now, return the existing detail if we have cached decrypted content

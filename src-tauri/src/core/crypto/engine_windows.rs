@@ -35,7 +35,7 @@ use x509_parser::extensions::GeneralName;
 
 use crate::core::db::models::MessageDetail;
 use crate::core::error::{CoreError, CoreResult};
-use crate::core::crypto::{CryptoScheme, CryptoProvider, MessageCryptoStatus, PassiveCryptoProvider, SignatureState, SignatureVerificationResult};
+use crate::core::crypto::{SignatureState, SignatureVerificationResult};
 
 #[cfg(feature = "crypto-windows")]
 use sequoia_openpgp::armor::{Kind, Reader as ArmorReader, ReaderMode, Writer as ArmorWriter};
@@ -154,7 +154,7 @@ impl WindowsCryptoEngine {
     /// Creates a new Windows crypto engine with the given configuration.
     pub fn with_config(config: EngineConfig) -> Result<Self> {
         #[cfg(feature = "crypto-windows")]
-        let pgp_keystore_path = config.pgp_keystore_path.clone()
+        let _pgp_keystore_path = config.pgp_keystore_path.clone()
             .or_else(|| std::env::home_dir().map(|h| h.join(".gnupg")))
             .filter(|p| p.exists());
 
@@ -362,6 +362,7 @@ impl WindowsCryptoEngine {
     }
 
     #[cfg(feature = "crypto-windows")]
+    #[allow(dead_code)]
     /// Finds an S/MIME identity for the given email (for signing).
     async fn find_smime_signer(&self, email: &str) -> Option<SmimeIdentity> {
         let identities = self.smime_identities.lock().await;
@@ -372,6 +373,7 @@ impl WindowsCryptoEngine {
     }
 
     #[cfg(feature = "crypto-windows")]
+    #[allow(dead_code)]
     /// Finds S/MIME identities for the given emails (for encryption).
     async fn find_smime_recipients(&self, emails: &[String]) -> Vec<SmimeIdentity> {
         let identities = self.smime_identities.lock().await;
@@ -569,6 +571,7 @@ impl WindowsCryptoEngine {
 
     /// Encrypts data using PGP (ASCII-armored).
     #[cfg(feature = "crypto-windows")]
+    #[allow(deprecated)]
     pub async fn pgp_encrypt(&self, data: &[u8], recipients: &[String]) -> Result<Vec<u8>> {
         let recip_identities = self.find_pgp_recipients(recipients).await;
         if recip_identities.is_empty() {

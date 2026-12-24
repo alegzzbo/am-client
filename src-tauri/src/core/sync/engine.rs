@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::core::crypto::{CryptoProvider, CryptoProviderExt, inspect_and_unprotect};
+use crate::core::crypto::{CryptoProviderExt, inspect_and_unprotect};
 use crate::core::db::Database;
 use crate::core::db::folders::{get_folder, recalculate_unread_count, update_folder_sync_state, upsert_folder};
 use crate::core::db::messages::{get_message_header, save_message_full};

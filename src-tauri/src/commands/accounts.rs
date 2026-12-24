@@ -23,16 +23,16 @@ pub struct SmimeCertInfo {
 }
 
 #[tauri::command]
-pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, CommandError> {
-    state.service.list_accounts().await.map_err(Into::into)
+pub async fn list_accounts(_state: State<'_, AppState>) -> Result<Vec<Account>, CommandError> {
+    _state.service.list_accounts().await.map_err(Into::into)
 }
 
 #[tauri::command]
 pub async fn create_account(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     request: CreateAccountRequest,
 ) -> Result<Account, CommandError> {
-    state
+    _state
         .service
         .create_account(request)
         .await
@@ -41,10 +41,10 @@ pub async fn create_account(
 
 #[tauri::command]
 pub async fn update_account(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     request: UpdateAccountRequest,
 ) -> Result<Account, CommandError> {
-    state
+    _state
         .service
         .update_account(request)
         .await
@@ -53,10 +53,10 @@ pub async fn update_account(
 
 #[tauri::command]
 pub async fn delete_account(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     account_id: String,
 ) -> Result<(), CommandError> {
-    state
+    _state
         .service
         .delete_account(&account_id)
         .await
@@ -65,9 +65,9 @@ pub async fn delete_account(
 
 #[tauri::command]
 pub async fn list_mail_providers(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
 ) -> Result<Vec<ProviderProfile>, CommandError> {
-    state
+    _state
         .service
         .list_mail_providers()
         .await
@@ -76,10 +76,10 @@ pub async fn list_mail_providers(
 
 #[tauri::command]
 pub async fn detect_mail_provider(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     email: String,
 ) -> Result<Option<ProviderProfile>, CommandError> {
-    state
+    _state
         .service
         .detect_mail_provider(&email)
         .await
@@ -88,10 +88,10 @@ pub async fn detect_mail_provider(
 
 #[tauri::command]
 pub async fn save_oauth_provider_app(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     request: SaveOAuthProviderAppRequest,
 ) -> Result<ProviderProfile, CommandError> {
-    state
+    _state
         .service
         .save_oauth_provider_app(request)
         .await
@@ -100,10 +100,10 @@ pub async fn save_oauth_provider_app(
 
 #[tauri::command]
 pub async fn clear_oauth_provider_app(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     provider_id: ProviderId,
 ) -> Result<(), CommandError> {
-    state
+    _state
         .service
         .clear_oauth_provider_app(provider_id)
         .await
@@ -112,11 +112,11 @@ pub async fn clear_oauth_provider_app(
 
 #[tauri::command]
 pub async fn start_oauth_login(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     request: StartOAuthLoginRequest,
 ) -> Result<OAuthLoginStartResponse, CommandError> {
     let should_open_browser = request.open_browser.unwrap_or(true);
-    let response = state.service.start_oauth_login(request).await?;
+    let response = _state.service.start_oauth_login(request).await?;
     if should_open_browser {
         if let Err(err) = launch_system_browser(&response.auth_url) {
             warn!(error = %err, "failed to open system browser for OAuth2 URL");
@@ -127,11 +127,11 @@ pub async fn start_oauth_login(
 
 #[tauri::command]
 pub async fn complete_oauth_login(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     session_id: String,
     timeout_secs: Option<u64>,
 ) -> Result<OAuthLoginResult, CommandError> {
-    state
+    _state
         .service
         .complete_oauth_login(&session_id, timeout_secs)
         .await
@@ -140,10 +140,10 @@ pub async fn complete_oauth_login(
 
 #[tauri::command]
 pub async fn cancel_oauth_login(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), CommandError> {
-    state
+    _state
         .service
         .cancel_oauth_login(&session_id)
         .await
@@ -187,7 +187,7 @@ pub async fn import_smime_certificate(
 #[cfg(feature = "crypto-windows")]
 #[tauri::command]
 pub async fn list_smime_certificates(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
 ) -> Result<Vec<SmimeCertInfo>, CommandError> {
     let engine = WindowsCryptoEngine::new().map_err(|e| CommandError {
         code: "internal".to_owned(),
@@ -286,7 +286,7 @@ pub async fn import_pgp_key(
 #[cfg(feature = "crypto-windows")]
 #[tauri::command]
 pub async fn list_pgp_keys(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
 ) -> Result<Vec<PgpKeyInfo>, CommandError> {
     let engine = WindowsCryptoEngine::new().map_err(|e| CommandError {
         code: "internal".to_owned(),
@@ -327,7 +327,7 @@ pub async fn list_pgp_keys(
 #[cfg(feature = "crypto-windows")]
 #[tauri::command]
 pub async fn export_pgp_key(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     fingerprint: String,
 ) -> Result<String, CommandError> {
     let engine = WindowsCryptoEngine::new().map_err(|e| CommandError {
@@ -339,7 +339,7 @@ pub async fn export_pgp_key(
         message: e.to_string(),
     })?;
 
-    let key = keys.iter()
+    let _key = keys.iter()
         .find(|k| k.fingerprint == fingerprint || k.fingerprint.starts_with(&fingerprint))
         .ok_or_else(|| CommandError {
             code: "not_found".to_owned(),

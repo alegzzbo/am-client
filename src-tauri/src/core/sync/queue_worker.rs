@@ -201,7 +201,7 @@ where
             let sender_email = payload.email.from.trim().to_string();
             
             // Protect the email if crypto is requested
-            let (formatted_rfc822, protected) = if let Some(ref protection) = payload.protection {
+            let (formatted_rfc822, _protected) = if let Some(ref protection) = payload.protection {
                 // Crypto protection requested
                 if let Some(ref engine) = crypto_engine {
                     let wire = WireEngine::new(engine.clone());

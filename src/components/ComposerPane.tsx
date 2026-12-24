@@ -125,6 +125,17 @@ export function ComposerPane({
     onUpdate: ({ editor: instance }) => {
       onUpdateDraft({ html: instance.getHTML() });
     },
+    // Paste plain text only (strip formatting) on Ctrl+V / Cmd+V
+    onPaste: (event: ClipboardEvent) => {
+      if (!editor || editor.isDestroyed) return false;
+      const clipboardData = event.clipboardData;
+      if (!clipboardData) return false;
+      const text = clipboardData.getData("text/plain");
+      if (text) {
+        editor.commands.insertContent(text.replace(/\n/g, "<p></p>"));
+      }
+      return false;
+    },
   });
 
   const insertSignature = (signature: Signature | null) => {
