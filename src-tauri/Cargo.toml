@@ -1,6 +1,6 @@
 [package]
 name = "am-client"
-version = "0.1.13"
+version = "0.1.14"
 description = "Desktop email client powered by Tauri v2, React, TypeScript, and SQLite FTS5"
 authors = ["AM Client Contributors"]
 edition = "2021"
@@ -44,17 +44,15 @@ rand = "0.8"
 sequoia-openpgp = { version = "=1.20.0", features = ["compression", "crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"], default-features = false, optional = true }
 openssl = { version = "0.10", features = ["v110"], optional = true }
 x509-parser = { version = "0.16", features = ["validate", "verify"], optional = true }
-pkcs7 = { version = "0.3", optional = true }
-der = { version = "0.8", optional = true }
 pem = { version = "2.0", optional = true }
 sha1 = { version = "0.10", optional = true }
 
 [features]
 default = []
 # Windows: S/MIME via pure Rust crypto (no PowerShell, no OpenSSL system dep), PGP via sequoia-openpgp
-crypto-windows = ["sequoia-openpgp", "x509-parser", "pkcs7", "der", "pem", "sha1"]
+crypto-windows = ["sequoia-openpgp", "x509-parser", "pem", "sha1"]
 # Unix: S/MIME via OpenSSL, PGP via sequoia
-crypto-unix = ["sequoia-openpgp", "openssl", "x509-parser", "pkcs7", "der", "pem"]
+crypto-unix = ["sequoia-openpgp", "openssl", "x509-parser", "pem"]
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

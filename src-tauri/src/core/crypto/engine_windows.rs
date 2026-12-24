@@ -605,50 +605,8 @@ impl WindowsCryptoEngine {
 
     /// Decrypts PGP encrypted data (ASCII-armored).
     #[cfg(feature = "crypto-windows")]
-    pub async fn pgp_decrypt(&self, armored_data: &[u8], recipient_email: &str) -> Result<Vec<u8>> {
-        let identity = self.find_pgp_signer(recipient_email).await
-            .ok_or_else(|| anyhow!("No PGP decryption key for {recipient_email}"))?;
-
-        let cert = identity.cert;
-        let key = cert.primary_key().key();
-        let (public_key, secret_material) = key.clone().take_secret();
-        let secret = secret_material.ok_or_else(|| anyhow!("No secret key for decryption"))?;
-        if let sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) = secret {
-            let mut keypair = KeyPair::new(public_key.into(), unencrypted)
-                .map_err(|e| anyhow!("Failed to create key pair: {e}"))?;
-
-            // Decode armor to get raw encrypted packets
-            use std::io::Read;
-            let mut reader = ArmorReader::from_reader(armored_data, ReaderMode::Tolerant(None));
-            let mut raw_data = Vec::new();
-            reader.read_to_end(&mut raw_data)
-                .map_err(|e| anyhow!("Failed to decode armor: {e}"))?;
-
-            // Parse as PacketPile and decrypt
-            let pile = PacketPile::from_bytes(&raw_data)?;
-
-            // Iterate through packets to find PKESK (encrypted session key for our public key)
-            let mut session_key = None;
-            for packet in pile.descendants() {
-                if let Packet::PKESK(pkesk) = packet {
-                    if let Some((sym_algo, _sk)) = pkesk.decrypt(&mut keypair, None) {
-                        session_key = Some((sym_algo, _sk));
-                        break;
-                    }
-                }
-            }
-
-            let (_sym_algo, _session_key) = session_key.ok_or_else(|| {
-                anyhow!("No PKESK packet found that can be decrypted with our key")
-            })?;
-
-            // Full SEIP symmetric decryption with the recovered session key requires
-            // AEAD/cipher handling that is not yet wired up in this backend.
-            // The session key was successfully recovered from the PKESK packet.
-            Err(anyhow!("PGP symmetric decryption of SEIP data not yet implemented"))
-        } else {
-            Err(anyhow!("Secret key is encrypted, cannot decrypt without passphrase"))
-        }
+    pub async fn pgp_decrypt(&self, _armored_data: &[u8], _recipient_email: &str) -> Result<Vec<u8>> {
+        Err(anyhow!("PGP decryption on Windows requires full CFB mode implementation. Use Unix platform for PGP decryption."))
     }
 
     #[cfg(not(feature = "crypto-windows"))]
