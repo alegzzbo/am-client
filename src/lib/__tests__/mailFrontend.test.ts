@@ -692,3 +692,93 @@ test("providerHelpers detects mail providers by domain and formats OAuth/securit
   });
   assert.ok(oauthMsg.includes("refresh_token"));
 });
+
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+test("React components call all hooks unconditionally before any early return", () => {
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(fullPath);
+      else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) files.push(fullPath);
+    }
+  };
+  walk(srcDir);
+
+  const isHookCall = (node: ts.CallExpression): string | null => {
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) return expr.text;
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === "React" &&
+      /^use[A-Z]/.test(expr.name.text)
+    ) {
+      return `React.${expr.name.text}`;
+    }
+    return null;
+  };
+
+  const containsReturn = (node: ts.Node): boolean => {
+    if (ts.isFunctionLike(node)) return false;
+    if (ts.isReturnStatement(node)) return true;
+    return ts.forEachChild(node, containsReturn) ?? false;
+  };
+
+  const isBranching = (node: ts.Node): boolean =>
+    ts.isIfStatement(node) ||
+    ts.isConditionalExpression(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isWhileStatement(node) ||
+    ts.isDoStatement(node) ||
+    ts.isSwitchStatement(node) ||
+    (ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken));
+
+  const violations: string[] = [];
+  for (const file of files) {
+    const source = readFileSync(file, "utf8");
+    const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, kind);
+
+    const checkFunction = (fn: ts.FunctionLikeDeclaration) => {
+      if (!fn.body || !ts.isBlock(fn.body)) return;
+      let seenReturn = false;
+      for (const stmt of fn.body.statements) {
+        const visit = (node: ts.Node, inBranch: boolean) => {
+          if (node !== fn && ts.isFunctionLike(node)) return;
+          if (ts.isCallExpression(node)) {
+            const hook = isHookCall(node);
+            if (hook && (seenReturn || inBranch)) {
+              const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+              violations.push(`${path.relative(srcDir, file)}:${line} ${hook}`);
+            }
+          }
+          const nextBranch = inBranch || isBranching(node);
+          ts.forEachChild(node, (child) => visit(child, nextBranch));
+        };
+        visit(stmt, false);
+        if (containsReturn(stmt)) seenReturn = true;
+      }
+    };
+
+    const walkAst = (node: ts.Node) => {
+      if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+        checkFunction(node);
+      }
+      ts.forEachChild(node, walkAst);
+    };
+    walkAst(sf);
+  }
+
+  assert.deepEqual(violations, []);
+});

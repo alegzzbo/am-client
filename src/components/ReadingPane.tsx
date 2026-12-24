@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { CopyAttachment } from "./CopyAttachment";
 import { MessageToolbar } from "./MessageToolbar";
 import {
@@ -6,7 +6,7 @@ import {
   HelpCircle, Layers, Lock, Mail, MapPin, Paperclip, Plus, ShieldCheck, Tag as TagIcon, X,
   Unlock,
 } from "lucide-react";
-import { mailApi } from "../lib/tauriApi";
+import { formatCommandError, mailApi } from "../lib/tauriApi";
 
 import { formatEventDateTimeRange } from "../lib/calendarUtils";
 
@@ -102,6 +102,50 @@ export function ReadingPane(props: ReadingPaneProps) {
   const [decryptedBody, setDecryptedBody] = useState<{ text_plain?: string; text_html?: string } | null>(null);
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [decryptError, setDecryptError] = useState<string | null>(null);
+  const autoDecryptAttemptedIdRef = useRef<string | null>(null);
+
+  const messageId = detail?.header.id ?? null;
+
+  useEffect(() => {
+    setDecryptedBody(null);
+    setDecryptError(null);
+    setIsDecrypting(false);
+  }, [messageId]);
+
+  const handleDecrypt = useCallback(async () => {
+    if (!messageId) return;
+    setIsDecrypting(true);
+    setDecryptError(null);
+    try {
+      const decrypted = await mailApi.decryptMessage(messageId);
+      const plainDecrypted = decrypted.body?.text_plain_decrypted ?? undefined;
+      const htmlDecrypted = decrypted.body?.text_html_decrypted ?? undefined;
+      if (plainDecrypted || htmlDecrypted) {
+        setDecryptedBody({
+          text_plain: plainDecrypted,
+          text_html: htmlDecrypted,
+        });
+      }
+    } catch (err) {
+      setDecryptError("Не удалось расшифровать письмо: " + formatCommandError(err));
+    } finally {
+      setIsDecrypting(false);
+    }
+  }, [messageId]);
+
+  // Auto-decrypt once per message when message loads if auto_decrypt is enabled
+  useEffect(() => {
+    if (
+      messageId &&
+      cryptoStatus?.is_encrypted &&
+      account?.auto_decrypt &&
+      !decryptedBody &&
+      autoDecryptAttemptedIdRef.current !== messageId
+    ) {
+      autoDecryptAttemptedIdRef.current = messageId;
+      void handleDecrypt();
+    }
+  }, [messageId, cryptoStatus?.is_encrypted, account?.auto_decrypt, decryptedBody, handleDecrypt]);
 
   if (isLoading) {
     return (
@@ -129,64 +173,14 @@ export function ReadingPane(props: ReadingPaneProps) {
   const senderEmail = extractEmailAddress(header.from_addr);
   const toList = parseAddressJson(header.to_addrs_json);
   const ccList = parseAddressJson(header.cc_addrs_json);
-  const decryptedHtml = decryptedBody?.text_html ?? body?.text_html_sanitized;
-  const decryptedPlain = decryptedBody?.text_plain ?? body?.text_plain;
+  const decryptedHtml = decryptedBody?.text_html ?? body?.text_html_decrypted ?? body?.text_html_sanitized;
+  const decryptedPlain = decryptedBody?.text_plain ?? body?.text_plain_decrypted ?? body?.text_plain;
   const hasHtml = Boolean(decryptedHtml?.trim());
   const hasPlain = Boolean(decryptedPlain?.trim());
   const showHtml = hasHtml && (!preferPlain || !hasPlain);
   const originalColors = originalColorsId === header.id;
 
   const position = threadMessages.findIndex(message => message.id === header.id);
-
-  const handleDecrypt = useCallback(async () => {
-    if (!detail) return;
-    setIsDecrypting(true);
-    setDecryptError(null);
-    try {
-      const decrypted = await mailApi.decryptMessage(header.id);
-      const plainDecrypted = decrypted.body?.text_plain_decrypted ?? undefined;
-      const htmlDecrypted = decrypted.body?.text_html_decrypted ?? undefined;
-      if (plainDecrypted || htmlDecrypted) {
-        setDecryptedBody({
-          text_plain: plainDecrypted,
-          text_html: htmlDecrypted,
-        });
-      }
-    } catch (err) {
-      setDecryptError("Не удалось расшифровать письмо: " + String(err));
-    } finally {
-      setIsDecrypting(false);
-    }
-  }, [header.id]);
-
-  // Auto-decrypt when message loads if auto_decrypt is enabled
-  useEffect(() => {
-    if (detail && cryptoStatus?.is_encrypted && account?.auto_decrypt && !decryptedBody) {
-      handleDecrypt();
-    }
-  }, [detail, cryptoStatus?.is_encrypted, account?.auto_decrypt, decryptedBody, handleDecrypt]);
-
-  if (isLoading) {
-    return (
-      <main className="flex flex-1 items-center justify-center bg-slate-950 text-xs text-slate-400">
-        Загрузка письма...
-      </main>
-    );
-  }
-
-  if (!detail) {
-    return (
-      <main className="flex flex-1 flex-col items-center justify-center gap-2 bg-slate-950 p-6 text-center text-slate-500">
-        <Mail className="h-10 w-10 text-slate-700" aria-hidden="true" />
-        <p className="text-sm font-medium text-slate-400">
-          Выберите письмо для просмотра
-        </p>
-        <p className="text-xs text-slate-500">
-          Горячие клавиши: J/K — навигация · R — ответить · F — переслать · Delete — удалить · Ctrl+N — новое
-        </p>
-      </main>
-    );
-  }
 
   return (
     <main className="mail-reader flex min-w-0 flex-1 flex-col bg-slate-950">
