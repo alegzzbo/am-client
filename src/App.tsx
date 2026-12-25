@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { hasCalendarData, readDelay, undoDraft } from "./lib/reader";
+import { hasCalendarData, readDelay, resolveEscapeAction, undoDraft } from "./lib/reader";
 import { mailboxViews } from "./lib/mailboxView";
 import { mailApi } from "./lib/tauriApi";
 
@@ -113,6 +113,7 @@ import type {
 export function App({ readerId = null }: { readerId?: string | null }) {
   const queryClient = useQueryClient();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const messageListRef = useRef<HTMLDivElement | null>(null);
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
   const [showSenderHistory, setShowSenderHistory] = useState(false);
@@ -1631,6 +1632,50 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     }
   }, [activeAccountId, showToast]);
 
+  const hasBlockingOverlay = Boolean(
+    previewFile ||
+    accountModalOpen ||
+    rulesModalOpen ||
+    notificationsModalOpen ||
+    templatesModalOpen ||
+    commandPaletteOpen ||
+    attachmentsModalOpen ||
+    contactsModalOpen ||
+    calendarModalOpen ||
+    tasksNotesModalOpen ||
+    quickActionsModalOpen,
+  );
+
+  const focusMessageList = useCallback(() => {
+    if (readerId) return;
+    requestAnimationFrame(() => {
+      const container = messageListRef.current;
+      if (!container) return;
+      const selectedOption = container.querySelector<HTMLElement>(
+        '[role="option"][aria-selected="true"]',
+      );
+      (selectedOption ?? container).focus({ preventScroll: true });
+    });
+  }, [readerId]);
+
+  const handleCloseComposer = useCallback(() => {
+    closeComposer();
+    if (!useMailStore.getState().composer) {
+      focusMessageList();
+    }
+  }, [closeComposer, focusMessageList]);
+
+  const closeDetachedReader = useCallback(() => {
+    if (!readerId || !tauriReady) return;
+    if (
+      document.querySelector("dialog[open]") ||
+      (CSS.supports("selector(:popover-open)") && document.querySelector(":popover-open"))
+    ) {
+      return;
+    }
+    void getCurrentWindow().close();
+  }, [readerId, tauriReady]);
+
   // Global keyboard shortcuts (SPEC.md §5 Stage 2)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1641,6 +1686,25 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       const key = /^[а-яё]$/i.test(e.key) && /^Key[A-Z]$/.test(e.code)
         ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
       if (composer && !(mod && key === "n")) return;
+
+      if (
+        resolveEscapeAction({
+          key: e.key,
+          isComposing: e.isComposing,
+          defaultPrevented: e.defaultPrevented,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          hasBlockingOverlay,
+          isComposerOpen: Boolean(composer),
+          readerId,
+        }) === "close_reader_window"
+      ) {
+        e.preventDefault();
+        closeDetachedReader();
+        return;
+      }
 
       if (readerId && mod && ["k", "n"].includes(key)) return;
       if (mod && key === "k") {
@@ -1749,6 +1813,8 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     previewFile,
+    hasBlockingOverlay,
+    closeDetachedReader,
     readerId,
     popOut,
     accountModalOpen,
@@ -2070,6 +2136,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             }
           />
           <MessageListPane
+            listRef={messageListRef}
             onPopOut={popOut}
             key={JSON.stringify([activeFolderId, debouncedQuery, quickFilter, threadMode])}
             folderName={activeView?.name ?? "Почта"}
@@ -2122,6 +2189,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               contactSuggestions={contactSuggestionsQuery.data ?? []}
               isSending={sendEmailMut.isPending}
               pastePlainText={notificationSettingsQuery.data?.paste_plain_text ?? false}
+              hasBlockingOverlay={hasBlockingOverlay}
               onUpdateDraft={updateComposer}
               onSaveDraft={handleSaveDraft}
               onSend={async (req) => {
@@ -2134,7 +2202,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               }}
               onOpenTemplatesManager={openTemplatesModal}
               onOpenSignaturesManager={openSignatures}
-              onClose={closeComposer}
+              onClose={handleCloseComposer}
             />
           </Suspense>
         ) : readerId && detailQuery.isError && !selectedDetail ? (
@@ -2152,6 +2220,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             decoding={redecodeMut.isPending}
             onDecode={(id, charset) => redecodeMut.mutate({ id, charset })}
             onPopOut={readerId ? undefined : popOut}
+            onEscape={readerId && !hasBlockingOverlay ? closeDetachedReader : undefined}
             detail={selectedDetail}
             isLoading={Boolean(selectedMessageId) && detailQuery.isLoading}
             folders={folders}

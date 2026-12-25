@@ -111,7 +111,7 @@ export function AttachmentPreview({ file, initialError, onClose }: {
             attachments={mail.attachments.map((part, i) => ({ ...part, id: String(i) }))}
             loadPart={(id) => mailApi.attachmentBytes(file.id, Number(id))}
             allowExternalImages={showImages} onAllowForMessage={() => setShowImages(true)}
-            senderEmail="" onAllowForSender={() => {}} originalColors={false} />
+            senderEmail="" onAllowForSender={() => {}} originalColors={false} onEscape={onClose} />
             : <pre className="font-sans whitespace-pre-wrap">{mail.text_plain}</pre>}
         </article>
       ) : error ? null

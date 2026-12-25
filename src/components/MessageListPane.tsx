@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type RefObject } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -52,6 +52,7 @@ interface MessageListPaneProps {
   onToggleRead: (messageId: string, nextRead: boolean) => void;
   onToggleFlag: (messageId: string, nextFlagged: boolean) => void;
   onTogglePin: (messageId: string, nextPinned: boolean) => void;
+  listRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function MessageListPane({
@@ -76,6 +77,7 @@ export function MessageListPane({
   onToggleRead,
   onToggleFlag,
   onTogglePin,
+  listRef,
 }: MessageListPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isSearchActive = Boolean(query);
@@ -320,7 +322,10 @@ export function MessageListPane({
       )}
 
       <div
-        ref={scrollRef}
+        ref={(node) => {
+          scrollRef.current = node;
+          if (listRef) listRef.current = node;
+        }}
         className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]"
         tabIndex={0}
         onKeyDown={event => {

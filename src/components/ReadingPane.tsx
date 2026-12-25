@@ -90,6 +90,7 @@ export interface ReadingPaneProps {
   onAllowImagesForMessage: (messageId: string) => void;
   onAllowImagesForSender: (senderEmail: string) => void;
   onDecrypt: (messageId: string) => Promise<void>;
+  onEscape?: () => void;
 }
 
 export function ReadingPane(props: ReadingPaneProps) {
@@ -99,6 +100,7 @@ export function ReadingPane(props: ReadingPaneProps) {
     cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages, account,
     onToggleSenderHistory, onSelectMessage, onDownloadHistoryAttachment, onRespondIcsInvite,
     onAddTag, onRemoveTag, onOpenAttachment, onSaveAttachment, onAllowImagesForMessage, onAllowImagesForSender,
+    onEscape,
   } = props;
   const [preferPlainId, setPreferPlainId] = useState<string | null>(null);
   const [originalColorsId, setOriginalColorsId] = useState<string | null>(null);
@@ -162,6 +164,14 @@ export function ReadingPane(props: ReadingPaneProps) {
       void handleDecrypt();
     }
   }, [messageId, cryptoStatus?.is_encrypted, account?.auto_decrypt, decryptedBody, handleDecrypt]);
+
+  const handleFrameEscape = useCallback(() => {
+    if (showTagMenu) {
+      setShowTagMenu(false);
+      return;
+    }
+    onEscape?.();
+  }, [showTagMenu, onEscape]);
 
   if (isLoading) {
     return (
@@ -339,7 +349,11 @@ export function ReadingPane(props: ReadingPaneProps) {
                 if (!event.currentTarget.contains(event.relatedTarget)) setShowTagMenu(false);
               }}
               onKeyDown={event => {
-                if (event.key === "Escape") setShowTagMenu(false);
+                if (event.key === "Escape" && showTagMenu) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setShowTagMenu(false);
+                }
               }}>
               <button
                 type="button"
@@ -577,6 +591,7 @@ export function ReadingPane(props: ReadingPaneProps) {
             highlightTerms={highlightTerms}
             onAllowForMessage={() => onAllowImagesForMessage(header.id)}
             onAllowForSender={() => onAllowImagesForSender(senderEmail)}
+            onEscape={handleFrameEscape}
           />
         ) : hasPlain && decryptedPlain ? (
           <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-4">

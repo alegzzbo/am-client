@@ -31,3 +31,36 @@ export function undoDraft(draft: ComposerDraft, sent: SendEmailRequest): Compose
     requestReadReceipt: Boolean(sent.email.read_receipt_to),
   };
 }
+
+export type EscapeAction = "none" | "close_composer" | "close_reader_window";
+
+export interface EscapeContext {
+  key: string;
+  isComposing?: boolean;
+  defaultPrevented?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  hasBlockingOverlay: boolean;
+  isComposerOpen: boolean;
+  readerId: string | null;
+}
+
+export function resolveEscapeAction(ctx: EscapeContext): EscapeAction {
+  if (
+    ctx.key !== "Escape" ||
+    ctx.isComposing ||
+    ctx.defaultPrevented ||
+    ctx.ctrlKey ||
+    ctx.metaKey ||
+    ctx.altKey ||
+    ctx.shiftKey ||
+    ctx.hasBlockingOverlay
+  ) {
+    return "none";
+  }
+  if (ctx.isComposerOpen) return "close_composer";
+  if (ctx.readerId) return "close_reader_window";
+  return "none";
+}

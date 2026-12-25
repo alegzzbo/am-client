@@ -17,6 +17,7 @@ interface SafeHtmlFrameProps {
   highlightTerms?: string[];
   onAllowForMessage: () => void;
   onAllowForSender: () => void;
+  onEscape?: () => void;
 }
 
 export function SafeHtmlFrame({
@@ -30,10 +31,14 @@ export function SafeHtmlFrame({
   highlightTerms = [],
   onAllowForMessage,
   onAllowForSender,
+  onEscape,
 }: SafeHtmlFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [frameHeight, setFrameHeight] = useState(420);
   const imageUrls = useRef(new Set<string>());
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+  const frameEscapeCleanupRef = useRef<(() => void) | null>(null);
 
   const { srcDoc, blockedExternalImages } = useMemo(
     () => buildSafeEmailSrcDoc(html, allowExternalImages, highlightTerms, originalColors),
@@ -54,10 +59,40 @@ export function SafeHtmlFrame({
     }
   };
 
+  const bindFrameEscape = (doc: Document) => {
+    frameEscapeCleanupRef.current?.();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.isComposing ||
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey ||
+        !onEscapeRef.current
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onEscapeRef.current();
+    };
+    doc.addEventListener("keydown", handleKeyDown);
+    frameEscapeCleanupRef.current = () => {
+      doc.removeEventListener("keydown", handleKeyDown);
+    };
+  };
+
   const loadInlineImages = () => {
     syncHeight();
-    const doc = iframeRef.current?.contentDocument;
+    let doc: Document | null = null;
+    try {
+      doc = iframeRef.current?.contentDocument ?? null;
+    } catch {
+      return;
+    }
     if (!doc) return;
+    bindFrameEscape(doc);
     const pending = new Map<string, Promise<string>>();
     for (const img of Array.from(doc.images)) {
       const src = img.getAttribute("src")?.trim() ?? "";
@@ -95,6 +130,13 @@ export function SafeHtmlFrame({
   useEffect(() => {
     setFrameHeight(420);
   }, [messageId, allowExternalImages]);
+
+  useEffect(() => {
+    return () => {
+      frameEscapeCleanupRef.current?.();
+      frameEscapeCleanupRef.current = null;
+    };
+  }, []);
 
   return (
     <div className="flex flex-col gap-2">

@@ -44,7 +44,7 @@ test("settings import validates file type, profile ports and required sections",
 });
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
-import { hasCalendarData, messageFromWindow, readDelay, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
 import { useMailStore } from "../../store/useMailStore.ts";
 
 test("reader stays on its message and the main composer survives navigation", () => {
@@ -1011,4 +1011,77 @@ test("ReadingPane stays mounted across message navigation and uses controlled th
   assert.equal(articleHasKey, false);
   assert.equal(hasDetailsElement, false);
   assert.equal(hasAriaExpandedThread, true);
+});
+
+test("resolveEscapeAction closes detached reader or composer without closing main window or bypassing overlays", () => {
+  const base = {
+    key: "Escape",
+    hasBlockingOverlay: false,
+    isComposerOpen: false,
+    readerId: null as string | null,
+  };
+
+  assert.equal(resolveEscapeAction(base), "none");
+  assert.equal(resolveEscapeAction({ ...base, isComposerOpen: true }), "close_composer");
+  assert.equal(resolveEscapeAction({ ...base, readerId: "msg-1" }), "close_reader_window");
+  assert.equal(
+    resolveEscapeAction({ ...base, readerId: "msg-1", isComposerOpen: true }),
+    "close_composer",
+  );
+
+  for (const patch of [
+    { hasBlockingOverlay: true },
+    { defaultPrevented: true },
+    { isComposing: true },
+    { ctrlKey: true },
+    { metaKey: true },
+    { altKey: true },
+    { shiftKey: true },
+    { key: "Enter" },
+  ]) {
+    assert.equal(resolveEscapeAction({ ...base, readerId: "msg-1", ...patch }), "none");
+    assert.equal(resolveEscapeAction({ ...base, isComposerOpen: true, ...patch }), "none");
+  }
+});
+
+test("reader window capability permits close only on detached message windows", () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const readerCap = JSON.parse(
+    readFileSync(path.join(rootDir, "src-tauri/capabilities/reader.json"), "utf8"),
+  ) as { windows: string[]; permissions: string[] };
+  const defaultCap = JSON.parse(
+    readFileSync(path.join(rootDir, "src-tauri/capabilities/default.json"), "utf8"),
+  ) as { windows: string[]; permissions: string[] };
+
+  assert.deepEqual(readerCap.windows, ["message-*"]);
+  assert.ok(readerCap.permissions.includes("core:window:allow-close"));
+  assert.ok(readerCap.permissions.includes("core:window:allow-destroy"));
+
+  assert.deepEqual(defaultCap.windows, ["main"]);
+  assert.ok(!defaultCap.permissions.includes("core:window:allow-close"));
+  assert.ok(!defaultCap.permissions.includes("core:window:allow-destroy"));
+});
+
+test("Escape handling covers iframe readers, tag menu, and recipient autocomplete without enabling iframe scripts", () => {
+  const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const frameSrc = readFileSync(path.join(baseDir, "components/SafeHtmlFrame.tsx"), "utf8");
+  const readingPaneSrc = readFileSync(path.join(baseDir, "components/ReadingPane.tsx"), "utf8");
+  const composerSrc = readFileSync(path.join(baseDir, "components/ComposerPane.tsx"), "utf8");
+
+  assert.ok(frameSrc.includes('sandbox="allow-same-origin"'));
+  assert.ok(!frameSrc.includes("allow-scripts"));
+  assert.ok(frameSrc.includes('doc.addEventListener("keydown", handleKeyDown)'));
+
+  const tagMenuIdx = readingPaneSrc.indexOf('event.key === "Escape" && showTagMenu');
+  assert.ok(tagMenuIdx >= 0);
+  const tagMenuBlock = readingPaneSrc.slice(tagMenuIdx, tagMenuIdx + 200);
+  assert.ok(tagMenuBlock.includes("event.preventDefault()"));
+  assert.ok(tagMenuBlock.includes("event.stopPropagation()"));
+
+  assert.ok(composerSrc.includes("resolveEscapeAction"));
+  const acIdx = composerSrc.indexOf('} else if (e.key === "Escape") {');
+  assert.ok(acIdx >= 0);
+  const acBlock = composerSrc.slice(acIdx, acIdx + 160);
+  assert.ok(acBlock.includes("e.preventDefault()"));
+  assert.ok(acBlock.includes("e.stopPropagation()"));
 });

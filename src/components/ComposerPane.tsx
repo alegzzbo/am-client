@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { EditorContent, Node as TiptapNode, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { plainTextToSlice } from "../lib/pastePlainText";
+import { resolveEscapeAction } from "../lib/reader";
 import { formatCommandError } from "../lib/tauriApi";
 import { senderAddress } from "../lib/mailboxView";
 import {
@@ -64,6 +65,7 @@ interface ComposerPaneProps {
   contactSuggestions: ContactSuggestion[];
   isSending: boolean;
   pastePlainText?: boolean;
+  hasBlockingOverlay?: boolean;
   onUpdateDraft: (patch: Partial<ComposerDraft>) => void;
   onSaveDraft: (req: SaveDraftRequest) => Promise<string | null>;
   onSend: (req: SendEmailRequest) => Promise<void>;
@@ -91,6 +93,7 @@ export function ComposerPane({
   contactSuggestions,
   isSending: queued,
   pastePlainText = false,
+  hasBlockingOverlay = false,
   onUpdateDraft,
   onSaveDraft,
   onSend,
@@ -118,6 +121,8 @@ export function ComposerPane({
   const [showRecipientCertPicker, setShowRecipientCertPicker] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyRef = useRef(false);
+  const closingRef = useRef(false);
   const pastePlainTextRef = useRef(pastePlainText);
   pastePlainTextRef.current = pastePlainText;
 
@@ -128,6 +133,7 @@ export function ComposerPane({
     extensions: [StarterKit, MailSignature],
     content: draft.html || "<p></p>",
     onUpdate: ({ editor: instance }) => {
+      dirtyRef.current = true;
       onUpdateDraft({ html: instance.getHTML() });
     },
     editorProps: {
@@ -153,6 +159,7 @@ export function ComposerPane({
 
   const insertSignature = (signature: Signature | null) => {
     if (!editor || editor.isDestroyed) return;
+    dirtyRef.current = true;
     editor.commands.setContent(applySignatureToDraftHtml(editor.getHTML(), signature));
     setShowSignatureMenu(false);
   };
@@ -196,6 +203,7 @@ export function ComposerPane({
       text_plain: editor.getText(),
       text_html: editor.getHTML(),
     };
+    dirtyRef.current = false;
     const previous = saving.current;
     const save = previous
       ? previous.then((id) => onSaveDraft({ ...request, draft_id: id ?? request.draft_id }))
@@ -226,6 +234,68 @@ export function ComposerPane({
     }
     await queueDraftSave(true);
   };
+
+  const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  escapeHandlerRef.current = (e: KeyboardEvent) => {
+    const hasDomOverlay = Boolean(
+      document.querySelector("dialog[open]") ||
+        (CSS.supports("selector(:popover-open)") && document.querySelector(":popover-open")),
+    );
+    if (
+      resolveEscapeAction({
+        key: e.key,
+        isComposing: e.isComposing,
+        defaultPrevented: e.defaultPrevented,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        hasBlockingOverlay: hasBlockingOverlay || hasDomOverlay,
+        isComposerOpen: true,
+        readerId: null,
+      }) !== "close_composer"
+    ) {
+      return;
+    }
+    if (showRecipientCertPicker) {
+      e.preventDefault();
+      setShowRecipientCertPicker(false);
+      return;
+    }
+    if (showTemplateMenu) {
+      e.preventDefault();
+      setShowTemplateMenu(false);
+      return;
+    }
+    if (showSignatureMenu) {
+      e.preventDefault();
+      setShowSignatureMenu(false);
+      return;
+    }
+    if (showSendLater) {
+      e.preventDefault();
+      setShowSendLater(false);
+      return;
+    }
+    if (isSending || closingRef.current) return;
+    e.preventDefault();
+    closingRef.current = true;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (dirtyRef.current) {
+      void flushDraftSave().finally(onClose);
+    } else {
+      onClose();
+    }
+  };
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => escapeHandlerRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
   useEffect(() => {
     if (!editor || editor.isDestroyed || isSending) return;
@@ -344,6 +414,8 @@ export function ComposerPane({
         <button
           type="button"
           onClick={() => {
+            if (closingRef.current) return;
+            closingRef.current = true;
             void flushDraftSave().finally(onClose);
           }}
           disabled={isSending}
@@ -378,6 +450,7 @@ export function ComposerPane({
               placeholder="user@example.com, team@company.ru"
               suggestions={contactSuggestions}
               onChange={(val) => {
+                dirtyRef.current = true;
                 setError(null);
                 onUpdateDraft({ to: val });
               }}
@@ -402,7 +475,10 @@ export function ComposerPane({
                   value={draft.cc}
                   placeholder="cc@example.com"
                   suggestions={contactSuggestions}
-                  onChange={(val) => onUpdateDraft({ cc: val })}
+                  onChange={(val) => {
+                    dirtyRef.current = true;
+                    onUpdateDraft({ cc: val });
+                  }}
                 />
               </div>
               <div className="flex items-center gap-2">
@@ -414,7 +490,10 @@ export function ComposerPane({
                   value={draft.bcc}
                   placeholder="bcc@example.com"
                   suggestions={contactSuggestions}
-                  onChange={(val) => onUpdateDraft({ bcc: val })}
+                  onChange={(val) => {
+                    dirtyRef.current = true;
+                    onUpdateDraft({ bcc: val });
+                  }}
                 />
               </div>
             </>
@@ -428,7 +507,10 @@ export function ComposerPane({
               id="compose-subject"
               type="text"
               value={draft.subject}
-              onChange={(e) => onUpdateDraft({ subject: e.target.value })}
+              onChange={(e) => {
+                dirtyRef.current = true;
+                onUpdateDraft({ subject: e.target.value });
+              }}
               placeholder="Тема письма"
               className="flex-1 rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
             />
@@ -627,6 +709,7 @@ export function ComposerPane({
                       key={tpl.id}
                       type="button"
                       onClick={() => {
+                        dirtyRef.current = true;
                         const { to, cc } = uniqueRecipients(
                           [draft.to, tpl.to_recipients].join(";"),
                           [draft.cc, tpl.cc_recipients].join(";"),
@@ -827,7 +910,7 @@ export function ComposerPane({
               />
               <span>Уведомление о прочтении</span>
             </label>
-            <span className="text-slate-500">Ctrl+Enter — отправить</span>
+            <span className="text-slate-500">Ctrl+Enter — отправить · Esc — закрыть</span>
           </div>
 
           <div className="relative flex items-center gap-2">
@@ -843,6 +926,8 @@ export function ComposerPane({
             <button
               type="button"
               onClick={() => {
+                if (closingRef.current) return;
+                closingRef.current = true;
                 void flushDraftSave().finally(onClose);
               }}
               disabled={isSending || loadingFiles}
@@ -1037,6 +1122,8 @@ function RecipientAutocompleteInput({
             e.preventDefault();
             applySuggestion(matches[activeIdx] ?? matches[0]);
           } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
             setFocused(false);
           }
         }}
