@@ -40,7 +40,8 @@ use crate::core::db::contacts::{
 };
 use crate::core::db::folders::{
     get_folder as db_get_folder, list_folders as db_list_folders,
-    reorder_folders as db_reorder_folders, resolve_sent_folder_remote as db_resolve_sent_folder_remote,
+    reorder_folders as db_reorder_folders, resolve_drafts_folder as db_resolve_drafts_folder,
+    resolve_sent_folder_remote as db_resolve_sent_folder_remote,
     set_folder_favorite as db_set_folder_favorite, total_unread_count as db_total_unread_count,
     upsert_folder as db_upsert_folder,
 };
@@ -72,6 +73,7 @@ use crate::core::db::search::{parse_search_query, search_messages as db_search_m
 use crate::core::db::sync_queue::{
     cancel_pending_sync_item as db_cancel_pending_sync_item,
     get_sync_item as db_get_sync_item, list_sync_items as db_list_sync_items,
+    supersede_pending_draft_syncs as db_supersede_pending_draft_syncs,
 };
 use crate::core::db::tags::{
     NewSavedSearch, SavedSearch, TagSummary, create_saved_search as db_create_saved_search,
@@ -131,9 +133,9 @@ use crate::core::smtp::{
     LettreSmtpClient, OutgoingEmail, SmtpClient, SmtpConfig, SmtpSecurity, build_lettre_message,
 };
 use crate::core::sync::{
-    AccountSyncReport, BackoffConfig, DeleteMessagePayload,
-    MoveMessagePayload, QueueProcessOptions, QueueRunReport, SendEmailPayload, SetFlaggedPayload, SetPinnedPayload,
-    SetReadPayload, SyncAction, enqueue_action, process_account_queue_once,
+    AccountSyncReport, BackoffConfig, DeleteMessagePayload, MoveMessagePayload,
+    QueueProcessOptions, QueueRunReport, SendEmailPayload, SetFlaggedPayload, SetPinnedPayload,
+    SetReadPayload, SyncAction, SyncDraftPayload, enqueue_action, process_account_queue_once,
     engine::{SyncFolderMessagesOptions, sync_folder_messages_cached},
     sync_folders,
 };
@@ -1108,14 +1110,11 @@ impl MailService {
     }
 
     pub async fn save_draft(&self, req: SaveDraftRequest) -> CoreResult<MessageDetail> {
-        self.db
+        let saved = self
+            .db
             .with_tx_async(move |tx| {
                 let account = db_get_account(tx, &req.account_id)?;
-                let folders = db_list_folders(tx, &req.account_id)?;
-                let drafts_folder = match folders
-                    .into_iter()
-                    .find(|f| f.folder_type == FolderType::Drafts)
-                {
+                let drafts_folder = match db_resolve_drafts_folder(tx, &req.account_id)? {
                     Some(f) => f,
                     None => db_upsert_folder(
                         tx,
@@ -1131,6 +1130,62 @@ impl MailService {
                         },
                     )?,
                 };
+
+                let existing_info: Option<(String, Option<i64>, Option<String>)> =
+                    match req.draft_id.as_deref() {
+                        Some(draft_id) => {
+                            let row: Option<(String, Option<i64>, Option<String>)> =
+                                rusqlite::OptionalExtension::optional(tx.query_row(
+                                    "SELECT folder_id, remote_uid, message_id_header
+                                     FROM messages
+                                     WHERE id = ?1 AND account_id = ?2",
+                                    rusqlite::params![draft_id, &req.account_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                ))?;
+                            row
+                        }
+                        None => None,
+                    };
+
+                let mut old_unsynced_msg_id: Option<String> = None;
+                if let Some((old_folder_id, old_remote_uid, old_msg_id)) = existing_info {
+                    if let Some(old_uid) = old_remote_uid.and_then(|u| u32::try_from(u).ok()) {
+                        let old_folder = db_get_folder(tx, &old_folder_id)?;
+                        let del_action = SyncAction::DeleteMessage(DeleteMessagePayload {
+                            folder_remote: old_folder.remote_name,
+                            remote_uid: old_uid,
+                        });
+                        crate::core::db::sync_queue::enqueue_sync_action(
+                            tx,
+                            &crate::core::db::models::NewSyncQueueItem {
+                                id: None,
+                                account_id: req.account_id.clone(),
+                                action_type: del_action.action_type().to_owned(),
+                                payload_json: del_action.to_payload_json()?,
+                                next_retry_at: None,
+                                created_at: None,
+                            },
+                        )?;
+                    } else {
+                        old_unsynced_msg_id = old_msg_id;
+                    }
+                }
+
+                let display_trimmed = account.display_name.trim();
+                let from_addr = crate::core::mime::EmailAddress {
+                    name: (!display_trimmed.is_empty()
+                        && !display_trimmed.eq_ignore_ascii_case(&account.email))
+                    .then(|| display_trimmed.to_owned()),
+                    email: account.email.clone(),
+                }
+                .format_display();
+                let domain = account
+                    .email
+                    .split('@')
+                    .nth(1)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("local.invalid");
+                let message_id_header = format!("<draft-{}@{domain}>", Uuid::new_v4());
 
                 let to_addrs_json = serde_json::to_string(&req.to)?;
                 let cc_addrs_json = serde_json::to_string(&req.cc)?;
@@ -1152,15 +1207,15 @@ impl MailService {
 
                 let upsert = UpsertMessage {
                     id: req.draft_id,
-                    account_id: req.account_id,
+                    account_id: req.account_id.clone(),
                     folder_id: drafts_folder.id,
                     remote_uid: None,
-                    message_id_header: None,
+                    message_id_header: Some(message_id_header.clone()),
                     in_reply_to: req.in_reply_to,
                     references_header: req.references,
                     thread_id: None,
                     subject: req.subject,
-                    from_addr: account.email,
+                    from_addr,
                     to_addrs_json,
                     cc_addrs_json,
                     date_ts: now_unix_secs(),
@@ -1178,7 +1233,7 @@ impl MailService {
                     signature_summary: String::new(),
                 };
 
-                db_save_message_full(
+                let detail = db_save_message_full(
                     tx,
                     &upsert,
                     req.text_plain.as_deref(),
@@ -1186,9 +1241,38 @@ impl MailService {
                     None,
                     None,
                     &[],
-                )
+                )?;
+
+                let mut superseded =
+                    db_supersede_pending_draft_syncs(tx, &req.account_id, &detail.header.id)?;
+                if let Some(prev_id) = old_unsynced_msg_id.filter(|s| !s.trim().is_empty()) {
+                    if !superseded.contains(&prev_id) {
+                        superseded.push(prev_id);
+                    }
+                }
+
+                let sync_action = SyncAction::SyncDraft(Box::new(SyncDraftPayload {
+                    draft_message_id: detail.header.id.clone(),
+                    expected_message_id_header: message_id_header,
+                    drafts_folder_remote: Some(drafts_folder.remote_name),
+                    superseded_message_ids: superseded,
+                }));
+                crate::core::db::sync_queue::enqueue_sync_action(
+                    tx,
+                    &crate::core::db::models::NewSyncQueueItem {
+                        id: None,
+                        account_id: req.account_id,
+                        action_type: sync_action.action_type().to_owned(),
+                        payload_json: sync_action.to_payload_json()?,
+                        next_retry_at: None,
+                        created_at: None,
+                    },
+                )?;
+                Ok(detail)
             })
-            .await
+            .await?;
+        self.outbox_changed.send_replace(());
+        Ok(saved)
     }
 
     pub async fn redecode_message(&self, id: String, charset: String) -> CoreResult<MessageDetail> {
@@ -1375,12 +1459,16 @@ impl MailService {
         let _ = build_lettre_message(&req.email)?;
 
         let acc_id = req.account_id.clone();
+        let draft_to_supersede = req.draft_message_id.clone();
         let sent_folder_remote = self
             .db
-            .with_conn_async(move |conn| {
+            .with_tx_async(move |tx| {
                 // Ensure account exists.
-                let _ = db_get_account(conn, &acc_id)?;
-                db_resolve_sent_folder_remote(conn, &acc_id)
+                let _ = db_get_account(tx, &acc_id)?;
+                if let Some(draft_id) = draft_to_supersede.as_deref() {
+                    let _ = db_supersede_pending_draft_syncs(tx, &acc_id, draft_id)?;
+                }
+                db_resolve_sent_folder_remote(tx, &acc_id)
             })
             .await?;
 
@@ -1574,6 +1662,14 @@ impl MailService {
         if !permanent {
             if let Some(trash) = trash_folder {
                 if source_folder.folder_type != FolderType::Trash && trash.id != source_folder.id {
+                    let cancel_acc = current.account_id.clone();
+                    let cancel_id = current.id.clone();
+                    let _ = self
+                        .db
+                        .with_tx_async(move |tx| {
+                            db_supersede_pending_draft_syncs(tx, &cancel_acc, &cancel_id)
+                        })
+                        .await;
                     self.move_message(&current.id, &trash.id, sink).await?;
                     return Ok(DeleteMessageResult {
                         message_id: current.id,
@@ -1585,8 +1681,12 @@ impl MailService {
         }
 
         let del_id = current.id.clone();
+        let del_acc_id = current.account_id.clone();
         self.db
-            .with_tx_async(move |tx| db_delete_message(tx, &del_id))
+            .with_tx_async(move |tx| {
+                let _ = db_supersede_pending_draft_syncs(tx, &del_acc_id, &del_id)?;
+                db_delete_message(tx, &del_id)
+            })
             .await?;
 
         if let Some(uid) = current.remote_uid.and_then(|u| u32::try_from(u).ok()) {
@@ -2015,7 +2115,7 @@ impl MailService {
             Err(err) => self.emit_sync_failure(&account.id, err, sink),
             Ok(q) => {
                 if q.completed > 0 {
-                    self.refresh_sent_folders_after_queue(&account.id, &mut imap, sink)
+                    self.refresh_post_queue_folders(&account.id, &mut imap, sink)
                         .await;
                 }
                 let _ = imap.logout().await;
@@ -2026,7 +2126,86 @@ impl MailService {
         report
     }
 
-    async fn refresh_sent_folders_after_queue<I: ImapClient + ?Sized>(
+    async fn enqueue_unsynced_local_drafts(&self, account_id: &str) {
+        let acc_id = account_id.to_owned();
+        let res = self
+            .db
+            .with_tx_async(move |tx| {
+                let account = db_get_account(tx, &acc_id)?;
+                let domain = account
+                    .email
+                    .split('@')
+                    .nth(1)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("local.invalid");
+                let mut stmt = tx.prepare(
+                    "SELECT m.id, f.remote_name, m.message_id_header
+                     FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account_id = ?1
+                       AND f.folder_type = 'drafts'
+                       AND m.remote_uid IS NULL
+                       AND m.awaiting_move = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sync_queue q
+                           WHERE q.account_id = m.account_id
+                             AND q.action_type = 'sync_draft'
+                             AND q.status IN ('pending', 'in_progress')
+                             AND json_extract(q.payload_json, '$.draft_message_id') = m.id
+                       )",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![&acc_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                let mut pending = Vec::new();
+                for row in rows {
+                    pending.push(row?);
+                }
+                drop(stmt);
+
+                for (draft_id, folder_remote, existing_msg_id) in pending {
+                    let msg_id = match existing_msg_id.filter(|s| s.starts_with("<draft-")) {
+                        Some(id) => id,
+                        None => {
+                            let generated = format!("<draft-{}@{domain}>", Uuid::new_v4());
+                            tx.execute(
+                                "UPDATE messages SET message_id_header = ?1 WHERE id = ?2",
+                                rusqlite::params![&generated, &draft_id],
+                            )?;
+                            generated
+                        }
+                    };
+                    let action = SyncAction::SyncDraft(Box::new(SyncDraftPayload {
+                        draft_message_id: draft_id,
+                        expected_message_id_header: msg_id,
+                        drafts_folder_remote: Some(folder_remote),
+                        superseded_message_ids: Vec::new(),
+                    }));
+                    crate::core::db::sync_queue::enqueue_sync_action(
+                        tx,
+                        &crate::core::db::models::NewSyncQueueItem {
+                            id: None,
+                            account_id: acc_id.clone(),
+                            action_type: action.action_type().to_owned(),
+                            payload_json: action.to_payload_json()?,
+                            next_retry_at: None,
+                            created_at: None,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(err) = res {
+            warn!(account_id = %account_id, error = %err, "failed to enqueue unsynced local drafts");
+        }
+    }
+
+    async fn refresh_post_queue_folders<I: ImapClient + ?Sized>(
         &self,
         account_id: &str,
         imap: &mut I,
@@ -2041,9 +2220,9 @@ impl MailService {
             Ok(list) => list,
             Err(_) => return,
         };
-        if !folders.iter().any(|f| f.folder_type == FolderType::Sent)
-            && sync_folders(&self.db, account_id, imap).await.is_ok()
-        {
+        let needs_folder_refresh = !folders.iter().any(|f| f.folder_type == FolderType::Sent)
+            || !folders.iter().any(|f| f.folder_type == FolderType::Drafts);
+        if needs_folder_refresh && sync_folders(&self.db, account_id, imap).await.is_ok() {
             let acc_id = account_id.to_owned();
             if let Ok(refreshed) = self
                 .db
@@ -2053,11 +2232,14 @@ impl MailService {
                 folders = refreshed;
             }
         }
-        for sent_folder in folders.into_iter().filter(|f| f.folder_type == FolderType::Sent) {
+        for folder in folders
+            .into_iter()
+            .filter(|f| matches!(f.folder_type, FolderType::Sent | FolderType::Drafts))
+        {
             let res = sync_folder_messages_cached(
                 &self.db,
                 account_id,
-                &sent_folder.id,
+                &folder.id,
                 imap,
                 self.crypto_engine.clone(),
                 50,
@@ -2071,8 +2253,8 @@ impl MailService {
                 Ok(rep) if rep.fetched_messages > 0 => {
                     sink.emit_new_messages(NewMessagesEvent {
                         account_id: account_id.to_owned(),
-                        folder_id: sent_folder.id,
-                        folder_name: sent_folder.name,
+                        folder_id: folder.id,
+                        folder_name: folder.name,
                         count: rep.fetched_messages,
                     });
                 }
@@ -2080,9 +2262,9 @@ impl MailService {
                 Err(err) => {
                     warn!(
                         account_id = %account_id,
-                        folder = %sent_folder.remote_name,
+                        folder = %folder.remote_name,
                         error = %err,
-                        "post-send Sent folder sync skipped"
+                        "post-queue Sent/Drafts folder sync skipped"
                     );
                 }
             }
@@ -2114,6 +2296,7 @@ impl MailService {
         });
 
         let now_ts = now_unix_secs();
+        self.enqueue_unsynced_local_drafts(account_id).await;
         let queue_report = match process_account_queue_once(
             &self.db,
             account_id,

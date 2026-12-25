@@ -1756,3 +1756,283 @@ async fn sent_folder_ranking_and_live_queue_resolution_prefer_outlook_sent() {
         "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"
     );
 }
+
+#[tokio::test]
+async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_send() {
+    use tempfile::TempDir;
+
+    use crate::core::db::folders::upsert_folder;
+    use crate::core::db::messages::reconcile_synced_draft;
+    use crate::core::db::models::NewFolder;
+    use crate::core::export::build_draft_eml_bytes;
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::{MailService, SaveDraftRequest};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = Database::open_in_memory().expect("in-memory db");
+    let account_id = create_test_account(&db, "draftuser@company.ru");
+
+    let (outlook_drafts_id, _) = db
+        .with_tx(|tx| {
+            let ascii_drafts = upsert_folder(
+                tx,
+                &NewFolder {
+                    id: None,
+                    account_id: account_id.clone(),
+                    name: "Drafts".to_owned(),
+                    remote_name: "Drafts".to_owned(),
+                    folder_type: FolderType::Drafts,
+                    unread_count: 0,
+                    uid_validity: None,
+                    last_synced_uid: 0,
+                },
+            )?;
+            let ru_drafts = upsert_folder(
+                tx,
+                &NewFolder {
+                    id: None,
+                    account_id: account_id.clone(),
+                    name: "Черновики".to_owned(),
+                    remote_name: "&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(),
+                    folder_type: FolderType::Drafts,
+                    unread_count: 0,
+                    uid_validity: None,
+                    last_synced_uid: 0,
+                },
+            )?;
+            Ok((ru_drafts.id, ascii_drafts.id))
+        })
+        .expect("seed drafts folders");
+
+    let service = MailService::new(
+        db.clone(),
+        Arc::new(InMemorySecretStore::new()),
+        tmp.path().to_path_buf(),
+    );
+
+    // 1. Save draft with no recipients -> stripped placeholder To header, queued as sync_draft.
+    let v1 = service
+        .save_draft(SaveDraftRequest {
+            account_id: account_id.clone(),
+            draft_id: None,
+            to: vec![],
+            cc: vec![],
+            in_reply_to: None,
+            references: None,
+            subject: "Черновик v1".to_owned(),
+            text_plain: Some("Текст 1".to_owned()),
+            text_html: Some("<p>Текст 1</p>".to_owned()),
+        })
+        .await
+        .expect("save draft v1");
+    assert_eq!(v1.header.folder_id, outlook_drafts_id);
+    assert!(v1.header.message_id_header.as_deref().is_some_and(|s| s.starts_with("<draft-")));
+
+    let raw_v1 = build_draft_eml_bytes(&v1).expect("build draft eml");
+    let raw_v1_str = String::from_utf8_lossy(&raw_v1);
+    assert!(
+        !raw_v1_str.to_ascii_lowercase().contains("undisclosed@local.invalid"),
+        "placeholder To header must be stripped for recipientless draft: {raw_v1_str}"
+    );
+
+    // 2. Saving v2 while v1 is still pending supersedes v1 so only one APPEND happens.
+    let v2 = service
+        .save_draft(SaveDraftRequest {
+            account_id: account_id.clone(),
+            draft_id: Some(v1.header.id.clone()),
+            to: vec!["peer@company.ru".to_owned()],
+            cc: vec![],
+            in_reply_to: None,
+            references: None,
+            subject: "Черновик v2".to_owned(),
+            text_plain: Some("Текст 2".to_owned()),
+            text_html: Some("<p>Текст 2</p>".to_owned()),
+        })
+        .await
+        .expect("save draft v2");
+    assert_eq!(v2.header.id, v1.header.id);
+
+    let mut mock_imap = MockImapClient {
+        folders: vec![
+            RemoteFolder {
+                name: "Drafts".to_owned(),
+                remote_name: "Drafts".to_owned(),
+                folder_type: FolderType::Drafts,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+            RemoteFolder {
+                name: "Черновики".to_owned(),
+                remote_name: "&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(),
+                folder_type: FolderType::Drafts,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let mock_smtp = MockSmtpClient::default();
+
+    let run1 = process_account_queue_once(
+        &db,
+        &account_id,
+        &mut mock_imap,
+        &mock_smtp,
+        None,
+        QueueProcessOptions {
+            now_ts: 1000,
+            batch_size: 10,
+        },
+        BackoffConfig::default(),
+    )
+    .await
+    .expect("upload draft v2");
+    assert_eq!(run1.completed, 1);
+    assert_eq!(mock_imap.appends.len(), 1);
+    assert_eq!(mock_imap.appends[0].0, "&BCcENQRABD0EPgQyBDgEOgQ4-");
+    assert_eq!(mock_imap.appends[0].1.as_deref(), Some(r"(\Draft \Seen)"));
+    assert!(
+        String::from_utf8_lossy(&mock_imap.appends[0].2).contains("peer@company.ru"),
+        "uploaded draft must include recipient"
+    );
+
+    // 3. Reconcile synced server UID 77 onto local row without creating a duplicate.
+    let v2_msg_id = v2.header.message_id_header.clone();
+    let reconciled = db
+        .with_tx(|tx| {
+            let mut synced_hdr = UpsertMessage {
+                id: None,
+                account_id: account_id.clone(),
+                folder_id: outlook_drafts_id.clone(),
+                remote_uid: Some(77),
+                message_id_header: v2_msg_id,
+                in_reply_to: None,
+                references_header: None,
+                thread_id: None,
+                subject: "Черновик v2".to_owned(),
+                from_addr: "draftuser@company.ru".to_owned(),
+                to_addrs_json: "[]".to_owned(),
+                cc_addrs_json: "[]".to_owned(),
+                date_ts: 1000,
+                snippet: "Текст 2".to_owned(),
+                is_read: true,
+                is_flagged: false,
+                is_pinned: false,
+                snoozed_until_ts: None,
+                has_attachments: false,
+                raw_size: 10,
+                crypto_scheme: 0,
+                is_signed: false,
+                is_encrypted: false,
+                signature_state: 0,
+                signature_summary: String::new(),
+            };
+            let ok = reconcile_synced_draft(tx, &synced_hdr)?;
+            synced_hdr.remote_uid = Some(78);
+            let dup = reconcile_synced_draft(tx, &synced_hdr)?;
+            Ok((ok, dup))
+        })
+        .expect("reconcile draft");
+    assert!(reconciled.0);
+    assert!(!reconciled.1);
+
+    // 4. Updating a synced draft deletes old UID 77 on IMAP and uploads v3.
+    let v3 = service
+        .save_draft(SaveDraftRequest {
+            account_id: account_id.clone(),
+            draft_id: Some(v2.header.id.clone()),
+            to: vec!["peer@company.ru".to_owned()],
+            cc: vec![],
+            in_reply_to: None,
+            references: None,
+            subject: "Черновик v3".to_owned(),
+            text_plain: Some("Текст 3".to_owned()),
+            text_html: Some("<p>Текст 3</p>".to_owned()),
+        })
+        .await
+        .expect("save draft v3");
+    assert_eq!(v3.header.remote_uid, None);
+
+    let run2 = process_account_queue_once(
+        &db,
+        &account_id,
+        &mut mock_imap,
+        &mock_smtp,
+        None,
+        QueueProcessOptions {
+            now_ts: 1001,
+            batch_size: 10,
+        },
+        BackoffConfig::default(),
+    )
+    .await
+    .expect("replace draft v2 with v3");
+    assert_eq!(run2.completed, 2);
+    assert_eq!(
+        mock_imap.deletes,
+        vec![("&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(), 77)]
+    );
+    assert_eq!(mock_imap.appends.len(), 2);
+
+    // 5. Sending a synced draft deletes its server UID 88 as well.
+    db.with_tx(|tx| {
+        tx.execute(
+            "UPDATE messages SET remote_uid = 88 WHERE id = ?1",
+            rusqlite::params![&v3.header.id],
+        )?;
+        Ok(())
+    })
+    .expect("set uid 88");
+
+    enqueue_action(
+        &db,
+        &account_id,
+        &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            email: OutgoingEmail {
+                from: "draftuser@company.ru".to_owned(),
+                to: vec!["peer@company.ru".to_owned()],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: None,
+                in_reply_to: None,
+                references: None,
+                subject: "Черновик v3".to_owned(),
+                text_plain: Some("Текст 3".to_owned()),
+                text_html: None,
+                attachments: vec![],
+                read_receipt_to: None,
+            },
+            draft_message_id: Some(v3.header.id.clone()),
+            sent_folder_remote: None,
+            protection: None,
+        })),
+        None,
+    )
+    .await
+    .expect("enqueue send draft");
+
+    let run3 = process_account_queue_once(
+        &db,
+        &account_id,
+        &mut mock_imap,
+        &mock_smtp,
+        None,
+        QueueProcessOptions {
+            now_ts: 1002,
+            batch_size: 10,
+        },
+        BackoffConfig::default(),
+    )
+    .await
+    .expect("send draft");
+    assert_eq!(run3.completed, 1);
+    assert_eq!(
+        mock_imap.deletes,
+        vec![
+            ("&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(), 77),
+            ("&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(), 88),
+        ]
+    );
+}

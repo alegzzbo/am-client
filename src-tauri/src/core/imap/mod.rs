@@ -818,6 +818,18 @@ pub(crate) fn is_sent_leaf_name(leaf_lower: &str) -> bool {
     sent_leaf_priority(leaf_lower) > 0
 }
 
+pub(crate) fn is_drafts_leaf_name(leaf_lower: &str) -> bool {
+    drafts_leaf_priority(leaf_lower) > 0
+}
+
+pub(crate) fn drafts_leaf_priority(leaf_lower: &str) -> u8 {
+    match leaf_lower {
+        "черновики" | "черновик" => 3,
+        "drafts" | "draft" => 2,
+        _ => 0,
+    }
+}
+
 pub(crate) fn sent_leaf_priority(leaf_lower: &str) -> u8 {
     match leaf_lower {
         "отправленные"
@@ -886,10 +898,12 @@ pub fn classify_folder(attrs: &[NameAttribute<'_>], remote_name: &str) -> Folder
     if is_sent_leaf_name(&leaf) {
         return FolderType::Sent;
     }
+    if is_drafts_leaf_name(&leaf) {
+        return FolderType::Drafts;
+    }
 
     match leaf.as_str() {
         "inbox" | "входящие" => FolderType::Inbox,
-        "drafts" | "draft" | "черновики" => FolderType::Drafts,
         "trash" | "deleted" | "deleted items" | "bin" | "корзина"
         | "удаленные" | "удалённые" | "удаленные элементы" => FolderType::Trash,
         "spam" | "junk" | "junk e-mail" | "junk email" | "спам" | "нежелательная почта" => FolderType::Spam,

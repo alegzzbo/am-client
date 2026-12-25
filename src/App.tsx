@@ -66,6 +66,7 @@ import {
   extractEmailAddress,
   extractSearchHighlightTerms,
   formatTagSearchToken,
+  parseAddressJson,
   pushRecentSearch,
   quickFilterToFlags,
 } from "./lib/searchUtils";
@@ -1452,6 +1453,9 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       try {
         const saved = await mailApi.saveDraft(req);
         void queryClient.invalidateQueries({ queryKey: ["folders"] });
+        void queryClient.invalidateQueries({ queryKey: ["messages"] });
+        void queryClient.invalidateQueries({ queryKey: ["messagePreviews"] });
+        void queryClient.invalidateQueries({ queryKey: ["messageDetail"] });
         return saved.header.id;
       } catch (err) {
         showToast("error", "Не удалось сохранить черновик. " + formatCommandError(err));
@@ -1459,6 +1463,57 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       }
     },
     [tauriReady, queryClient, showToast],
+  );
+
+  const isDraftMessage = Boolean(
+    isCurrentDetail &&
+      selectedDetail &&
+      (foldersQuery.data ?? []).some(
+        (f) => f.id === selectedDetail.header.folder_id && f.folder_type === "drafts",
+      ),
+  );
+
+  const handleEditDraft = useCallback(
+    (detail: MessageDetail) => {
+      const h = detail.header;
+      const toStr = parseAddressJson(h.to_addrs_json)
+        .map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+        .join(", ");
+      const ccStr = parseAddressJson(h.cc_addrs_json)
+        .map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+        .join(", ");
+      const rawHtml = detail.body?.text_html_sanitized?.trim();
+      const rawPlain = detail.body?.text_plain ?? "";
+      const html = rawHtml
+        ? rawHtml
+        : rawPlain
+          ? rawPlain
+              .split(/\r?\n\r?\n/)
+              .map(
+                (p) =>
+                  `<p>${p
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/\r?\n/g, "<br>")}</p>`,
+              )
+              .join("")
+          : "<p></p>";
+      openComposer({
+        mode: h.in_reply_to ? "reply" : "new",
+        accountId: h.account_id,
+        draftId: h.id,
+        to: toStr,
+        cc: ccStr,
+        bcc: "",
+        subject: h.subject,
+        html,
+        inReplyTo: h.in_reply_to,
+        references: h.references_header,
+        protection: { scheme: "none" },
+      });
+    },
+    [openComposer],
   );
 
   const handleOpenAttachment = async (file: Attachment | AllAttachmentItem, windows = false) => {
@@ -2150,6 +2205,8 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               runQuickActionMut.mutate({ actionId, messageIds: [messageId] })
             }
             onOpenQuickActionsManager={openQuickActionsModal}
+            isDraftMessage={isDraftMessage}
+            onEditDraft={handleEditDraft}
             onReply={handleReply}
             onForward={handleForward}
             onToggleRead={(id, isRead) => toggleReadMut.mutate({ id, isRead })}

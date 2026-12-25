@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::time::{timeout, Duration};
@@ -7,16 +8,18 @@ use tracing::{debug, warn};
 use crate::core::crypto::{CryptoProviderExt, ProtectionOptions, WireEngine};
 use crate::core::db::Database;
 use crate::core::db::folders::{
-    SentFolderCandidate, is_primary_sent_scope, list_sent_folder_stats, rank_sent_candidates,
+    SentFolderCandidate, get_folder, is_primary_sent_scope, list_sent_folder_stats,
+    rank_sent_candidates,
 };
-use crate::core::db::messages::delete_message;
+use crate::core::db::messages::{delete_message, get_message_detail};
 use crate::core::db::models::{FolderType, SyncStatus};
 use crate::core::db::sync_queue::{
     fetch_ready_sync_items, mark_completed, mark_retry_or_failed, try_claim,
 };
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::imap::{
-    ImapClient, is_sent_leaf_name, sent_leaf_priority, split_decoded_mailbox_path,
+    ImapClient, drafts_leaf_priority, is_drafts_leaf_name, is_sent_leaf_name, sent_leaf_priority,
+    split_decoded_mailbox_path,
 };
 use crate::core::smtp::SmtpClient;
 use crate::core::sync::SyncAction;
@@ -116,7 +119,7 @@ where
 
         // Never time out the entire send-and-file operation as one unit. After SMTP
         // acceptance the only outstanding work is filing a copy and deleting the draft.
-        let exec_result = if matches!(action, SyncAction::SendEmail(_)) {
+        let exec_result = if matches!(action, SyncAction::SendEmail(_) | SyncAction::SyncDraft(_)) {
             execute_action(db, account_id, imap, smtp, crypto_engine.clone(), action).await
         } else {
             match timeout(Duration::from_secs(45), execute_action(db, account_id, imap, smtp, crypto_engine.clone(), action)).await {
@@ -198,11 +201,28 @@ where
     Ok(report)
 }
 
-async fn resolve_sent_append_targets<I: ImapClient + ?Sized>(
+fn matches_special_leaf(target_type: FolderType, leaf_lower: &str) -> bool {
+    match target_type {
+        FolderType::Sent => is_sent_leaf_name(leaf_lower),
+        FolderType::Drafts => is_drafts_leaf_name(leaf_lower),
+        _ => false,
+    }
+}
+
+fn special_leaf_priority(target_type: FolderType, leaf_lower: &str) -> u8 {
+    match target_type {
+        FolderType::Sent => sent_leaf_priority(leaf_lower),
+        FolderType::Drafts => drafts_leaf_priority(leaf_lower),
+        _ => 0,
+    }
+}
+
+async fn resolve_special_append_targets<I: ImapClient + ?Sized>(
     db: &Database,
     account_id: &str,
     imap: &mut I,
-    hinted_sent: Option<&str>,
+    target_type: FolderType,
+    hinted: Option<&str>,
 ) -> Vec<String> {
     let acc_id = account_id.to_owned();
     let db_stats = db
@@ -219,15 +239,15 @@ async fn resolve_sent_append_targets<I: ImapClient + ?Sized>(
         );
         let (_, leaf) = split_decoded_mailbox_path(&folder.remote_name);
         let leaf_lower = leaf.to_lowercase();
-        if folder.folder_type == FolderType::Sent
-            || is_sent_leaf_name(&folder.name.trim().to_lowercase())
-            || is_sent_leaf_name(&leaf_lower)
+        if folder.folder_type == target_type
+            || matches_special_leaf(target_type, &folder.name.trim().to_lowercase())
+            || matches_special_leaf(target_type, &leaf_lower)
         {
-            let leaf_tier = sent_leaf_priority(&leaf_lower);
+            let leaf_tier = special_leaf_priority(target_type, &leaf_lower);
             let name_tier = if leaf_tier > 0 {
                 leaf_tier
             } else {
-                sent_leaf_priority(&folder.name.trim().to_lowercase())
+                special_leaf_priority(target_type, &folder.name.trim().to_lowercase())
             };
             db_candidates.push(SentFolderCandidate {
                 is_primary_scope: is_primary_sent_scope(&folder.remote_name),
@@ -247,8 +267,8 @@ async fn resolve_sent_append_targets<I: ImapClient + ?Sized>(
                 .filter(|rf| {
                     let (_, leaf) = split_decoded_mailbox_path(&rf.remote_name);
                     rf.selectable
-                        && (rf.folder_type == FolderType::Sent
-                            || is_sent_leaf_name(&leaf.to_lowercase()))
+                        && (rf.folder_type == target_type
+                            || matches_special_leaf(target_type, &leaf.to_lowercase()))
                 })
                 .map(|rf| {
                     let (db_special, msg_count, last_synced_uid) = db_by_remote
@@ -256,11 +276,11 @@ async fn resolve_sent_append_targets<I: ImapClient + ?Sized>(
                         .copied()
                         .unwrap_or((false, 0, 0));
                     let (_, leaf) = split_decoded_mailbox_path(&rf.remote_name);
-                    let leaf_tier = sent_leaf_priority(&leaf.to_lowercase());
+                    let leaf_tier = special_leaf_priority(target_type, &leaf.to_lowercase());
                     let name_tier = if leaf_tier > 0 {
                         leaf_tier
                     } else {
-                        sent_leaf_priority(&rf.name.trim().to_lowercase())
+                        special_leaf_priority(target_type, &rf.name.trim().to_lowercase())
                     };
                     SentFolderCandidate {
                         is_primary_scope: is_primary_sent_scope(&rf.remote_name),
@@ -281,7 +301,7 @@ async fn resolve_sent_append_targets<I: ImapClient + ?Sized>(
         _ => rank_sent_candidates(db_candidates),
     };
 
-    if let Some(hint) = hinted_sent
+    if let Some(hint) = hinted
         .map(str::trim)
         .filter(|s| !s.is_empty() && !targets.iter().any(|t| t == s))
     {
@@ -348,10 +368,11 @@ where
 
             // SMTP has already delivered the email; post-send housekeeping must not trigger
             // duplicate SMTP retries if APPEND or local draft cleanup fails.
-            let sent_targets = resolve_sent_append_targets(
+            let sent_targets = resolve_special_append_targets(
                 db,
                 account_id,
                 imap,
+                FolderType::Sent,
                 payload.sent_folder_remote.as_deref(),
             )
             .await;
@@ -380,13 +401,37 @@ where
 
             if let Some(draft_id) = payload.draft_message_id {
                 let delete_res = db
-                    .with_tx_async(move |tx| match delete_message(tx, &draft_id) {
-                        Ok(()) | Err(CoreError::NotFound(_)) => Ok(()),
-                        Err(err) => Err(err),
+                    .with_tx_async(move |tx| {
+                        let remote_info: Option<(String, Option<i64>)> = tx
+                            .query_row(
+                                "SELECT f.remote_name, m.remote_uid
+                                 FROM messages m
+                                 JOIN folders f ON f.id = m.folder_id
+                                 WHERE m.id = ?1",
+                                params![&draft_id],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?;
+                        match delete_message(tx, &draft_id) {
+                            Ok(()) | Err(CoreError::NotFound(_)) => Ok(remote_info),
+                            Err(err) => Err(err),
+                        }
                     })
                     .await;
-                if let Err(err) = delete_res {
-                    warn!(error = %err, "SMTP send succeeded, but local draft deletion failed");
+                match delete_res {
+                    Ok(Some((folder_remote, Some(uid_i64)))) => {
+                        if let Ok(uid) = u32::try_from(uid_i64) {
+                            let _ = timeout(
+                                Duration::from_secs(15),
+                                imap.delete_message(&folder_remote, uid),
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(error = %err, "SMTP send succeeded, but local draft deletion failed");
+                    }
                 }
             }
             if let Some(message) = copy_error {
@@ -443,6 +488,113 @@ where
         SyncAction::DeleteMessage(payload) => {
             imap.delete_message(&payload.folder_remote, payload.remote_uid)
                 .await
+        }
+        SyncAction::SyncDraft(payload) => {
+            for old_msg_id in payload.superseded_message_ids {
+                let acc = account_id.to_owned();
+                let keep_id = payload.draft_message_id.clone();
+                let stale_rows: Vec<(String, String, Option<i64>)> = db
+                    .with_conn_async(move |conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT m.id, f.remote_name, m.remote_uid
+                             FROM messages m
+                             JOIN folders f ON f.id = m.folder_id
+                             WHERE m.account_id = ?1
+                               AND m.message_id_header = ?2
+                               AND m.id <> ?3",
+                        )?;
+                        let rows = stmt.query_map(params![acc, old_msg_id, keep_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?;
+                        let mut out = Vec::new();
+                        for r in rows {
+                            out.push(r?);
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .unwrap_or_default();
+                for (stale_id, folder_remote, remote_uid) in stale_rows {
+                    if let Some(uid) = remote_uid.and_then(|u| u32::try_from(u).ok()) {
+                        let _ = timeout(
+                            Duration::from_secs(15),
+                            imap.delete_message(&folder_remote, uid),
+                        )
+                        .await;
+                    }
+                    let _ = db
+                        .with_tx_async(move |tx| match delete_message(tx, &stale_id) {
+                            Ok(()) | Err(CoreError::NotFound(_)) => Ok(()),
+                            Err(err) => Err(err),
+                        })
+                        .await;
+                }
+            }
+
+            let draft_id = payload.draft_message_id.clone();
+            let expected_id = payload.expected_message_id_header.clone();
+            let current = db
+                .with_conn_async(move |conn| {
+                    let detail = match get_message_detail(conn, &draft_id) {
+                        Ok(d) => d,
+                        Err(CoreError::NotFound(_)) => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
+                    let folder = get_folder(conn, &detail.header.folder_id)?;
+                    Ok(Some((detail, folder)))
+                })
+                .await?;
+            let Some((detail, folder)) = current else {
+                return Ok(());
+            };
+            if folder.folder_type != FolderType::Drafts
+                || detail.header.remote_uid.is_some()
+                || detail.header.message_id_header.as_deref() != Some(expected_id.as_str())
+            {
+                return Ok(());
+            }
+
+            let raw_rfc822 = crate::core::export::build_draft_eml_bytes(&detail)?;
+            let mut drafts_targets = resolve_special_append_targets(
+                db,
+                account_id,
+                imap,
+                FolderType::Drafts,
+                payload.drafts_folder_remote.as_deref(),
+            )
+            .await;
+            if drafts_targets.is_empty() {
+                drafts_targets.push("Drafts".to_owned());
+            }
+
+            let mut last_err = None;
+            for target in drafts_targets {
+                match timeout(
+                    Duration::from_secs(30),
+                    imap.append_message(&target, Some(r"(\Draft \Seen)"), &raw_rfc822),
+                )
+                .await
+                {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(err)) => {
+                        warn!(
+                            account_id = %account_id,
+                            folder = %target,
+                            error = %err,
+                            "IMAP APPEND to Drafts folder failed"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        return Err(CoreError::Imap(
+                            "сервер IMAP не ответил за 30 секунд при сохранении черновика".into(),
+                        ));
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                CoreError::Imap("не удалось сохранить черновик на сервере".into())
+            }))
         }
     }
 }

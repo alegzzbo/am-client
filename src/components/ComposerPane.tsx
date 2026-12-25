@@ -174,48 +174,72 @@ export function ComposerPane({
     }
   }, [account, draft.protection, onUpdateDraft]);
 
-  // Debounced auto-save draft into local SQLite.
+  // Debounced auto-save draft into local SQLite & IMAP queue.
+  const queueDraftSave = (immediate = false): Promise<string | null> => {
+    if (!editor || editor.isDestroyed || isSending) return Promise.resolve(draft.draftId);
+    const hasContent =
+      draft.to.trim().length > 0 ||
+      draft.cc.trim().length > 0 ||
+      draft.subject.trim().length > 0 ||
+      editor.getText().trim().length > 0;
+    if (!hasContent) {
+      return immediate ? (saving.current ?? Promise.resolve(draft.draftId)) : Promise.resolve(draft.draftId);
+    }
+    const request: SaveDraftRequest = {
+      account_id: account.id,
+      draft_id: draft.draftId,
+      to: parseRecipientInput(draft.to),
+      cc: parseRecipientInput(draft.cc),
+      in_reply_to: draft.inReplyTo,
+      references: draft.references,
+      subject: draft.subject,
+      text_plain: editor.getText(),
+      text_html: editor.getHTML(),
+    };
+    const previous = saving.current;
+    const save = previous
+      ? previous.then((id) => onSaveDraft({ ...request, draft_id: id ?? request.draft_id }))
+      : onSaveDraft(request);
+    saving.current = save;
+    return save.then((savedId) => {
+      if (editor.isDestroyed) return savedId;
+      if (savedId && savedId !== draft.draftId) {
+        onUpdateDraft({ draftId: savedId });
+      }
+      if (savedId) {
+        setDraftSavedAt(
+          new Date().toLocaleTimeString("ru-RU", {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        );
+      }
+      return savedId;
+    });
+  };
+
+  const flushDraftSave = async (): Promise<void> => {
+    if (isSending || sending.current) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    await queueDraftSave(true);
+  };
+
   useEffect(() => {
     if (!editor || editor.isDestroyed || isSending) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     const hasContent =
       draft.to.trim().length > 0 ||
+      draft.cc.trim().length > 0 ||
       draft.subject.trim().length > 0 ||
       (editor?.getText().trim().length ?? 0) > 0;
     if (!hasContent) return;
 
     saveTimerRef.current = setTimeout(() => {
-      if (editor.isDestroyed) return;
-      const request: SaveDraftRequest = {
-        account_id: account.id,
-        draft_id: draft.draftId,
-        to: parseRecipientInput(draft.to),
-        cc: parseRecipientInput(draft.cc),
-        in_reply_to: draft.inReplyTo,
-        references: draft.references,
-        subject: draft.subject,
-        text_plain: editor?.getText() ?? "",
-        text_html: editor?.getHTML() ?? draft.html,
-      };
-      const previous = saving.current;
-      const save = previous
-        ? previous.then((id) => onSaveDraft({ ...request, draft_id: id ?? request.draft_id }))
-        : onSaveDraft(request);
-      saving.current = save;
-      void save.then((savedId) => {
-        if (editor.isDestroyed) return;
-        if (savedId && savedId !== draft.draftId) {
-          onUpdateDraft({ draftId: savedId });
-        }
-        if (savedId) {
-          setDraftSavedAt(
-            new Date().toLocaleTimeString("ru-RU", {
-              hour: "2-digit",
-              minute: "2-digit",
-            }),
-          );
-        }
-      });
+      saveTimerRef.current = null;
+      void queueDraftSave(false);
     }, 1500);
 
     return () => {
@@ -319,7 +343,9 @@ export function ComposerPane({
         </div>
         <button
           type="button"
-          onClick={onClose}
+          onClick={() => {
+            void flushDraftSave().finally(onClose);
+          }}
           disabled={isSending}
           aria-label="Закрыть редактор"
           className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
@@ -812,6 +838,18 @@ export function ComposerPane({
               className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
             >
               Отмена
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void flushDraftSave().finally(onClose);
+              }}
+              disabled={isSending || loadingFiles}
+              title="Сохранить черновик и закрыть редактор"
+              className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+            >
+              В черновики
             </button>
 
             <button

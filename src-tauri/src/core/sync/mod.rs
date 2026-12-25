@@ -81,6 +81,17 @@ pub struct CopyMessagePayload {
     pub remote_uid: u32,
 }
 
+/// Typed payload for `action_type = "sync_draft"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDraftPayload {
+    pub draft_message_id: String,
+    pub expected_message_id_header: String,
+    #[serde(default)]
+    pub drafts_folder_remote: Option<String>,
+    #[serde(default)]
+    pub superseded_message_ids: Vec<String>,
+}
+
 /// Typed payload for `action_type = "delete_message"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteMessagePayload {
@@ -98,6 +109,7 @@ pub enum SyncAction {
     MoveMessage(MoveMessagePayload),
     CopyMessage(CopyMessagePayload),
     DeleteMessage(DeleteMessagePayload),
+    SyncDraft(Box<SyncDraftPayload>),
 }
 
 impl SyncAction {
@@ -110,6 +122,7 @@ impl SyncAction {
             Self::MoveMessage(_) => "move_message",
             Self::CopyMessage(_) => "copy_message",
             Self::DeleteMessage(_) => "delete_message",
+            Self::SyncDraft(_) => "sync_draft",
         }
     }
 
@@ -122,6 +135,7 @@ impl SyncAction {
             Self::MoveMessage(p) => serde_json::to_string(p)?,
             Self::CopyMessage(p) => serde_json::to_string(p)?,
             Self::DeleteMessage(p) => serde_json::to_string(p)?,
+            Self::SyncDraft(p) => serde_json::to_string(p)?,
         };
         Ok(json)
     }
@@ -137,6 +151,9 @@ impl SyncAction {
             "move_message" => Ok(Self::MoveMessage(serde_json::from_str(&item.payload_json)?)),
             "copy_message" => Ok(Self::CopyMessage(serde_json::from_str(&item.payload_json)?)),
             "delete_message" => Ok(Self::DeleteMessage(serde_json::from_str(&item.payload_json)?)),
+            "sync_draft" => Ok(Self::SyncDraft(Box::new(serde_json::from_str(
+                &item.payload_json,
+            )?))),
             other => Err(CoreError::InvalidInput(format!(
                 "unsupported sync_queue action_type: {other}"
             ))),

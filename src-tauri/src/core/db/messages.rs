@@ -700,6 +700,30 @@ pub(crate) fn reconcile_move(conn: &Connection, message: &UpsertMessage) -> Core
     Ok(changed != 0)
 }
 
+/// Binds the newly APPENDed server UID (and target folder_id) onto a locally saved draft row
+/// matching its `<draft-...>` Message-ID header, preventing duplicate draft rows on sync.
+pub(crate) fn reconcile_synced_draft(conn: &Connection, message: &UpsertMessage) -> CoreResult<bool> {
+    let (Some(uid), Some(msg_id)) = (message.remote_uid, message.message_id_header.as_deref()) else {
+        return Ok(false);
+    };
+    if !msg_id.starts_with("<draft-") {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE messages SET folder_id = ?1, remote_uid = ?2
+         WHERE id = (
+             SELECT id FROM messages
+             WHERE account_id = ?3
+               AND remote_uid IS NULL
+               AND message_id_header = ?4
+             ORDER BY rowid LIMIT 1
+         )
+         AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND remote_uid = ?2)",
+        params![message.folder_id, uid, message.account_id, msg_id],
+    )?;
+    Ok(changed != 0)
+}
+
 pub fn move_message_to_folder(
     conn: &Connection,
     message_id: &str,

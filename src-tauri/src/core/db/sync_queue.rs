@@ -200,3 +200,63 @@ pub fn cancel_pending_sync_item(conn: &Connection, id: &str) -> CoreResult<bool>
     )?;
     Ok(deleted > 0)
 }
+
+/// Removes superseded pending `sync_draft` items for `draft_message_id` and returns all
+/// `Message-ID` headers they tracked so any already-uploaded revisions can still be cleaned up.
+pub fn supersede_pending_draft_syncs(
+    conn: &Connection,
+    account_id: &str,
+    draft_message_id: &str,
+) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json
+         FROM sync_queue
+         WHERE account_id = ?1
+           AND status = 'pending'
+           AND action_type = 'sync_draft'
+           AND json_extract(payload_json, '$.draft_message_id') = ?2",
+    )?;
+    let rows = stmt.query_map(params![account_id, draft_message_id], |row| {
+        row.get::<_, String>(0)
+    })?;
+
+    #[derive(serde::Deserialize)]
+    struct DraftIds {
+        #[serde(default)]
+        expected_message_id_header: Option<String>,
+        #[serde(default)]
+        superseded_message_ids: Vec<String>,
+    }
+
+    let mut collected = Vec::new();
+    for row in rows {
+        let json = row?;
+        if let Ok(parsed) = serde_json::from_str::<DraftIds>(&json) {
+            if let Some(expected) = parsed
+                .expected_message_id_header
+                .filter(|s| !s.trim().is_empty())
+            {
+                if !collected.contains(&expected) {
+                    collected.push(expected);
+                }
+            }
+            for prev in parsed.superseded_message_ids {
+                if !prev.trim().is_empty() && !collected.contains(&prev) {
+                    collected.push(prev);
+                }
+            }
+        }
+    }
+    drop(stmt);
+
+    conn.execute(
+        "DELETE FROM sync_queue
+         WHERE account_id = ?1
+           AND status = 'pending'
+           AND action_type = 'sync_draft'
+           AND json_extract(payload_json, '$.draft_message_id') = ?2",
+        params![account_id, draft_message_id],
+    )?;
+
+    Ok(collected)
+}

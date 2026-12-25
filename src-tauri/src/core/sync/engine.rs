@@ -366,7 +366,9 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     if item.remote.raw_size > 0 {
                         header.raw_size = item.remote.raw_size;
                     }
-                    if crate::core::db::messages::reconcile_move(tx, &header)? {
+                    if crate::core::db::messages::reconcile_move(tx, &header)?
+                        || crate::core::db::messages::reconcile_synced_draft(tx, &header)?
+                    {
                         continue;
                     }
                     // Apply crypto inspection results

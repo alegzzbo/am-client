@@ -1,6 +1,6 @@
 import { useId, useRef, type ReactNode } from "react";
 import {
-  CheckSquare, Clock, Download, Ellipsis, Eye, Filter, FolderInput, Forward,
+  CheckSquare, Clock, Download, Ellipsis, Eye, FileEdit, Filter, FolderInput, Forward,
   History, Mail, MailOpen, Maximize2, Paperclip, Pin, Reply, ShieldAlert,
   Star, Trash2, Unlock, Zap, type LucideIcon,
 } from "lucide-react";
@@ -51,7 +51,7 @@ type Props = ReadingPaneProps & {
 };
 
 export function MessageToolbar({
-  detail, folders, quickActions, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
+  detail, folders, quickActions, isDraftMessage, onEditDraft, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
   onSnooze, onMoveMessage, onRunQuickAction, onOpenQuickActionsManager, onPopOut,
   onDeleteMessage, onCreateFilter, onCreateTaskFromEmail, onToggleWatchThread, isThreadWatched,
   onToggleSenderHistory, showSenderHistory, onExportEml, decoding, onDecode, onDecrypt,
@@ -62,8 +62,14 @@ export function MessageToolbar({
   const pinLabel = h.is_pinned ? "Открепить" : "Закрепить";
   const thread = h.thread_id;
   return <header aria-label="Действия с письмом" className="message-toolbar flex shrink-0 items-center border-b border-slate-800 bg-slate-900/80 text-xs text-slate-300">
+    {isDraftMessage && onEditDraft && (
+      <button type="button" title="Продолжить редактирование черновика" aria-label="Изменить черновик" onClick={() => onEditDraft(detail)}
+        className="reply-action bg-blue-600 font-medium text-white">
+        <FileEdit size={16}/><span>Изменить</span>
+      </button>
+    )}
     <button type="button" title="Ответить (R)" aria-label="Ответить" onClick={() => onReply(detail)}
-      className="reply-action bg-blue-600 font-medium text-white">
+      className={isDraftMessage && onEditDraft ? "forward-action bg-slate-800 text-slate-100" : "reply-action bg-blue-600 font-medium text-white"}>
       <Reply size={16}/><span>Ответить</span>
     </button>
     <button type="button" title="Переслать (F)" aria-label="Переслать" onClick={() => onForward(detail)}

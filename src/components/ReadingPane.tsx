@@ -72,6 +72,8 @@ export interface ReadingPaneProps {
   onCreateTaskFromEmail: (detail: MessageDetail) => void;
   onRunQuickAction: (actionId: string, messageId: string) => void;
   onOpenQuickActionsManager: () => void;
+  isDraftMessage?: boolean;
+  onEditDraft?: (detail: MessageDetail) => void;
   onReply: (detail: MessageDetail) => void;
   onForward: (detail: MessageDetail, asAttachment?: boolean) => void;
   onToggleRead: (messageId: string, nextRead: boolean) => void;

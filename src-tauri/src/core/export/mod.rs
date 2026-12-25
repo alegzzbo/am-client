@@ -165,6 +165,39 @@ pub fn export_message_to_eml(
     })
 }
 
+/// Builds RFC 5322 bytes suitable for `IMAP APPEND (\Draft \Seen)` without leaving a synthetic
+/// placeholder `To: undisclosed@local.invalid` header when a draft has no recipients yet.
+pub fn build_draft_eml_bytes(detail: &MessageDetail) -> CoreResult<Vec<u8>> {
+    let has_valid_recipient = !stored_recipients(&detail.header.to_addrs_json).is_empty()
+        || !stored_recipients(&detail.header.cc_addrs_json).is_empty();
+    let raw = export_message_to_eml(detail, &[])?.data;
+    if has_valid_recipient {
+        return Ok(raw);
+    }
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 2);
+    let Some(header_end) = split_pos else {
+        return Ok(raw);
+    };
+    let placeholder = b"To: undisclosed@local.invalid\r\n";
+    let headers = &raw[..header_end];
+    if let Some(pos) = headers
+        .windows(placeholder.len())
+        .position(|w| w.eq_ignore_ascii_case(placeholder))
+    {
+        // Match only at start of header block or right after CRLF.
+        if pos == 0 || (pos >= 2 && &headers[pos - 2..pos] == b"\r\n") {
+            let mut stripped = Vec::with_capacity(raw.len() - placeholder.len());
+            stripped.extend_from_slice(&raw[..pos]);
+            stripped.extend_from_slice(&raw[pos + placeholder.len()..]);
+            return Ok(stripped);
+        }
+    }
+    Ok(raw)
+}
+
 /// Performs a consistent online (hot) SQLite backup using SQLite's native `VACUUM INTO ?1`.
 pub fn backup_database_to_path(conn: &Connection, dest_path: &Path) -> CoreResult<BackupReport> {
     if dest_path.as_os_str().is_empty() {

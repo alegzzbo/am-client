@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::core::db::models::{Folder, FolderType, NewFolder};
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::imap::{
-    decode_mailbox_name, is_sent_leaf_name, sent_leaf_priority, split_decoded_mailbox_path,
+    decode_mailbox_name, drafts_leaf_priority, is_drafts_leaf_name, is_sent_leaf_name,
+    sent_leaf_priority, split_decoded_mailbox_path,
 };
 
 const FOLDER_COLUMNS: &str =
@@ -24,7 +25,7 @@ pub(super) fn folder_label(name: &str, remote_name: &str) -> String {
         "inbox" => "Входящие".into(),
         "sent" | "sent items" | "sent mail" | "sent messages"
         | "отправленные" | "отправленные элементы" | "отправленная почта" | "отправленные сообщения" => "Отправленные".into(),
-        "drafts" | "draft" => "Черновики".into(),
+        "drafts" | "draft" | "черновики" | "черновик" => "Черновики".into(),
         "trash" | "deleted" | "deleted items" | "bin"
         | "удаленные" | "удалённые" | "удаленные элементы" => "Корзина".into(),
         "spam" | "junk" | "junk e-mail" | "junk email" | "нежелательная почта" => "Спам".into(),
@@ -351,6 +352,42 @@ pub fn resolve_sent_folder_remote(
         })
         .collect();
     Ok(rank_sent_candidates(candidates).into_iter().next())
+}
+
+pub fn resolve_drafts_folder(
+    conn: &Connection,
+    account_id: &str,
+) -> CoreResult<Option<Folder>> {
+    let stats = list_sent_folder_stats(conn, account_id)?;
+    let mut drafts_by_remote: HashMap<String, Folder> = HashMap::new();
+    let mut candidates = Vec::new();
+    for (folder, is_special_use, msg_count) in stats {
+        let (_, leaf) = split_decoded_mailbox_path(&folder.remote_name);
+        let leaf_lower = leaf.to_lowercase();
+        let name_lower = folder.name.trim().to_lowercase();
+        if folder.folder_type == FolderType::Drafts
+            || is_drafts_leaf_name(&name_lower)
+            || is_drafts_leaf_name(&leaf_lower)
+        {
+            let leaf_tier = drafts_leaf_priority(&leaf_lower);
+            let name_tier = if leaf_tier > 0 {
+                leaf_tier
+            } else {
+                drafts_leaf_priority(&name_lower)
+            };
+            candidates.push(SentFolderCandidate {
+                is_primary_scope: is_primary_sent_scope(&folder.remote_name),
+                remote_name: folder.remote_name.clone(),
+                is_special_use,
+                msg_count,
+                last_synced_uid: folder.last_synced_uid,
+                name_tier,
+            });
+            drafts_by_remote.entry(folder.remote_name.clone()).or_insert(folder);
+        }
+    }
+    let best = rank_sent_candidates(candidates).into_iter().next();
+    Ok(best.and_then(|remote| drafts_by_remote.remove(&remote)))
 }
 
 /// Returns total unread message count across all Inbox folders (or all folders) for the tray badge.
