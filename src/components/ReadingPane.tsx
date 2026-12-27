@@ -23,6 +23,7 @@ import type {
   Attachment,
   Folder,
   MessageCryptoStatus,
+  OpenedMessage,
   MessageDetail,
   MessageHeader,
   ParsedIcsEvent,
@@ -89,7 +90,6 @@ export interface ReadingPaneProps {
   onExportEml: (messageId: string) => void;
   onAllowImagesForMessage: (messageId: string) => void;
   onAllowImagesForSender: (senderEmail: string) => void;
-  onDecrypt: (messageId: string) => Promise<void>;
   onEscape?: () => void;
 }
 
@@ -97,7 +97,7 @@ export function ReadingPane(props: ReadingPaneProps) {
   const {
     detail, isLoading, allTags, messageTags, highlightTerms, threadMessages, threadMode,
     threadExpanded, onToggleThreadExpanded, icsInvites,
-    cryptoStatus, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages, account,
+    cryptoStatus: detected, senderHistory, senderHistoryLoading, showSenderHistory, allowExternalImages, account,
     onToggleSenderHistory, onSelectMessage, onDownloadHistoryAttachment, onRespondIcsInvite,
     onAddTag, onRemoveTag, onOpenAttachment, onSaveAttachment, onAllowImagesForMessage, onAllowImagesForSender,
     onEscape,
@@ -106,7 +106,8 @@ export function ReadingPane(props: ReadingPaneProps) {
   const [originalColorsId, setOriginalColorsId] = useState<string | null>(null);
   const [showTagMenu, setShowTagMenu] = useState(false);
   const [customTagInput, setCustomTagInput] = useState("");
-  const [decryptedBody, setDecryptedBody] = useState<{ text_plain?: string; text_html?: string } | null>(null);
+  const [opened, setOpened] = useState<(OpenedMessage & { id: string }) | null>(null);
+  const pendingRequest = useRef(0);
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [decryptError, setDecryptError] = useState<string | null>(null);
   const autoDecryptAttemptedIdRef = useRef<string | null>(null);
@@ -116,7 +117,9 @@ export function ReadingPane(props: ReadingPaneProps) {
   const messageId = detail?.header.id ?? null;
 
   useEffect(() => {
-    setDecryptedBody(null);
+    pendingRequest.current++;
+    autoDecryptAttemptedIdRef.current = null;
+    setOpened(null);
     setDecryptError(null);
     setIsDecrypting(false);
     setShowTagMenu(false);
@@ -130,40 +133,35 @@ export function ReadingPane(props: ReadingPaneProps) {
     active?.scrollIntoView({ block: "nearest" });
   }, [threadExpanded, messageId, threadMessages.length]);
 
-  const handleDecrypt = useCallback(async () => {
+  const openedMessage = opened?.id === messageId ? opened : null;
+  const cryptoStatus = openedMessage?.status ?? detected;
+  const openProtected = useCallback(async (verify: boolean) => {
     if (!messageId) return;
+    const token = ++pendingRequest.current;
     setIsDecrypting(true);
     setDecryptError(null);
+    setOpened(null);
     try {
-      const decrypted = await mailApi.decryptMessage(messageId);
-      const plainDecrypted = decrypted.body?.text_plain_decrypted ?? undefined;
-      const htmlDecrypted = decrypted.body?.text_html_decrypted ?? undefined;
-      if (plainDecrypted || htmlDecrypted) {
-        setDecryptedBody({
-          text_plain: plainDecrypted,
-          text_html: htmlDecrypted,
-        });
-      }
+      const result = await mailApi.decryptMessage(messageId, verify);
+      if (token === pendingRequest.current) setOpened({ ...result, id: messageId });
     } catch (err) {
-      setDecryptError("Не удалось расшифровать письмо: " + formatCommandError(err));
+      if (token === pendingRequest.current) setDecryptError(formatCommandError(err));
     } finally {
-      setIsDecrypting(false);
+      if (token === pendingRequest.current) setIsDecrypting(false);
     }
   }, [messageId]);
+  const handleDecrypt = () => {
+    autoDecryptAttemptedIdRef.current = messageId;
+    return openProtected(true);
+  };
 
-  // Auto-decrypt once per message when message loads if auto_decrypt is enabled
   useEffect(() => {
-    if (
-      messageId &&
-      cryptoStatus?.is_encrypted &&
-      account?.auto_decrypt &&
-      !decryptedBody &&
-      autoDecryptAttemptedIdRef.current !== messageId
-    ) {
+    if (!messageId || !account || !detected || autoDecryptAttemptedIdRef.current === messageId) return;
+    if (detected.is_encrypted ? account.auto_decrypt : detected.is_signed && account.auto_verify) {
       autoDecryptAttemptedIdRef.current = messageId;
-      void handleDecrypt();
+      void openProtected(account.auto_verify);
     }
-  }, [messageId, cryptoStatus?.is_encrypted, account?.auto_decrypt, decryptedBody, handleDecrypt]);
+  }, [messageId, detected, account, openProtected]);
 
   const handleFrameEscape = useCallback(() => {
     if (showTagMenu) {
@@ -195,12 +193,14 @@ export function ReadingPane(props: ReadingPaneProps) {
     );
   }
 
-  const { header, body, attachments } = detail;
+  const { header, body } = detail;
+  const attachments = openedMessage ? [] : detail.attachments;
+  const actionLabel = isDecrypting ? "Открытие…" : cryptoStatus?.is_encrypted && !openedMessage ? "Расшифровать" : "Проверить подпись";
   const senderEmail = extractEmailAddress(header.from_addr);
   const toList = parseAddressJson(header.to_addrs_json);
   const ccList = parseAddressJson(header.cc_addrs_json);
-  const decryptedHtml = decryptedBody?.text_html ?? body?.text_html_decrypted ?? body?.text_html_sanitized;
-  const decryptedPlain = decryptedBody?.text_plain ?? body?.text_plain_decrypted ?? body?.text_plain;
+  const decryptedHtml = openedMessage ? openedMessage.text_html : body?.text_html_sanitized;
+  const decryptedPlain = openedMessage ? openedMessage.text_plain : body?.text_plain;
   const hasHtml = Boolean(decryptedHtml?.trim());
   const hasPlain = Boolean(decryptedPlain?.trim());
   const preferPlain = preferPlainId === header.id;
@@ -426,19 +426,19 @@ export function ReadingPane(props: ReadingPaneProps) {
           <section
             role="status"
             aria-label="Статус криптозащиты письма"
-            className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3.5 py-2 text-xs text-emerald-100"
+            className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-slate-600 bg-slate-900 px-3.5 py-2 text-xs text-slate-200"
           >
             {cryptoStatus.is_encrypted ? (
-              <Lock className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+              <Lock className="h-4 w-4 shrink-0 text-slate-300" aria-hidden="true" />
             ) : (
-              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+              <ShieldCheck className="h-4 w-4 shrink-0 text-slate-300" aria-hidden="true" />
             )}
-            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300">
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase">
               {cryptoStatus.scheme === "pgp" ? "OpenPGP" : "S/MIME"}
             </span>
             {cryptoStatus.is_signed && (
               <>
-                <span className={`rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 ${
+                <span className={`rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                   cryptoStatus.signature_state === "valid" ? "text-emerald-200" :
                   cryptoStatus.signature_state === "invalid" ? "text-rose-200" :
                   "text-amber-200"
@@ -450,17 +450,18 @@ export function ReadingPane(props: ReadingPaneProps) {
                 </span>
               </>
             )}
-            <span className="text-emerald-200">{cryptoStatus.summary}</span>
-            {cryptoStatus.is_encrypted && (
+            {cryptoStatus.is_encrypted && <span>{openedMessage ? "Расшифровано" : "Зашифровано"}</span>}
+            {cryptoStatus.signature_state === "unverified" && openedMessage && <span>Проверьте адрес отправителя и доверие к ключу или сертификату.</span>}
+            {(!openedMessage || cryptoStatus.is_signed) && (
               <button
                 type="button"
                 onClick={handleDecrypt}
                 disabled={isDecrypting}
                 className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-emerald-600/20 px-2 py-1 text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50 disabled:cursor-not-allowed transition"
-                aria-label={isDecrypting ? "Расшифровка..." : "Расшифровать письмо"}
+                aria-label={actionLabel}
               >
                 <Unlock className="h-3 w-3" aria-hidden="true" />
-                <span className="text-[11px] font-medium">{isDecrypting ? "Расшифровка..." : "Расшифровать"}</span>
+                <span className="text-[11px] font-medium">{actionLabel}</span>
               </button>
             )}
             {decryptError && (
@@ -535,6 +536,23 @@ export function ReadingPane(props: ReadingPaneProps) {
           </section>
         )}
 
+        {openedMessage && openedMessage.attachments.length > 0 && (
+          <section aria-label="Вложения защищённого письма" className="mb-3 flex flex-wrap gap-2">
+            {openedMessage.attachments.map((file, index) => (
+              <button type="button" key={index} className="inline-flex items-center gap-2 rounded border border-slate-700 px-3 py-2 text-xs text-blue-200"
+                onClick={() => {
+                  const link = document.createElement("a");
+                  link.href = URL.createObjectURL(new Blob([new Uint8Array(file.data)], { type: "application/octet-stream" }));
+                  link.download = file.filename;
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+                }}>
+                <Download size={15} />{file.filename} · {formatBytes(file.data.length)}
+              </button>
+            ))}
+          </section>
+        )}
+
         {/* Attachments */}
         {attachments.length > 0 && (
           <section
@@ -582,7 +600,15 @@ export function ReadingPane(props: ReadingPaneProps) {
         {/* Message Body */}
         {showHtml && decryptedHtml ? (
           <SafeHtmlFrame
-            attachments={attachments}
+            key={openedMessage ? "protected" : "original"}
+            attachments={openedMessage
+              ? openedMessage.attachments.map(({ filename, content_id, content_type }, index) => ({
+                  id: String(index), filename, content_id, content_type,
+                }))
+              : attachments}
+            loadPart={openedMessage
+              ? async id => new Uint8Array(openedMessage.attachments[Number(id)].data).buffer
+              : undefined}
             messageId={header.id}
             senderEmail={senderEmail}
             html={decryptedHtml}

@@ -99,6 +99,7 @@ export function AccountModal({
     has_private_key: boolean;
   }>>([]);
   const [smimeSelectedThumbprint, setSmimeSelectedThumbprint] = useState<string | null>(null);
+  const [pfxPassword, setPfxPassword] = useState("");
   const [smimeLoading, setSmimeLoading] = useState(false);
   const [smimeError, setSmimeError] = useState<string | null>(null);
 
@@ -117,6 +118,22 @@ export function AccountModal({
   const [pgpError, setPgpError] = useState<string | null>(null);
 
   const [showCryptoSection, setShowCryptoSection] = useState(false);
+
+  useEffect(() => {
+    if (!open || !showCryptoSection) return;
+    let cancelled = false;
+    setSmimeError(null);
+    setPgpError(null);
+    void mailApi.listSmimeCertificates().then(
+      items => { if (!cancelled) setSmimeCertificates(items); },
+      err => { if (!cancelled) setSmimeError(formatCommandError(err)); },
+    );
+    void mailApi.listPgpKeys().then(
+      items => { if (!cancelled) setPgpKeys(items); },
+      err => { if (!cancelled) setPgpError(formatCommandError(err)); },
+    );
+    return () => { cancelled = true; };
+  }, [open, showCryptoSection]);
 
   // Crypto defaults (per-account)
   const [cryptoScheme, setCryptoScheme] = useState<number>(0); // 0=none, 1=pgp, 2=smime
@@ -240,10 +257,8 @@ export function AccountModal({
         setAutoEncrypt(editingAccount.auto_encrypt ?? false);
         setAutoDecrypt(editingAccount.auto_decrypt ?? true);
         setAutoVerify(editingAccount.auto_verify ?? true);
-        // Set selected certificate thumbprint if available
-        if (editingAccount.sign_cert_thumbprint) {
-          setSmimeSelectedThumbprint(editingAccount.sign_cert_thumbprint);
-        }
+        setSmimeSelectedThumbprint(editingAccount.crypto_scheme === 2 ? editingAccount.sign_cert_thumbprint ?? null : null);
+        setPgpSelectedFingerprint(editingAccount.crypto_scheme === 1 ? editingAccount.sign_cert_thumbprint ?? null : null);
       } else {
         setEmail("");
         setDisplayName("");
@@ -264,6 +279,7 @@ export function AccountModal({
         setAutoDecrypt(true);
         setAutoVerify(true);
         setSmimeSelectedThumbprint(null);
+        setPgpSelectedFingerprint(null);
       }
       setDetectedProvider(null);
       setOauthClientId("");
@@ -502,9 +518,9 @@ export function AccountModal({
           verify_connection: verifyConnection,
           // Crypto settings
           crypto_scheme: cryptoScheme,
-          auto_sign: autoSign,
-          auto_encrypt: autoEncrypt,
-          sign_cert_thumbprint: smimeSelectedThumbprint,
+          auto_sign: cryptoScheme !== 0 && autoSign,
+          auto_encrypt: cryptoScheme !== 0 && autoEncrypt,
+          sign_cert_thumbprint: cryptoScheme === 1 ? pgpSelectedFingerprint : cryptoScheme === 2 ? smimeSelectedThumbprint : null,
           auto_decrypt: autoDecrypt,
           auto_verify: autoVerify,
         });
@@ -531,9 +547,9 @@ export function AccountModal({
           verify_connection: verifyConnection,
           // Crypto settings
           crypto_scheme: cryptoScheme,
-          auto_sign: autoSign,
-          auto_encrypt: autoEncrypt,
-          sign_cert_thumbprint: smimeSelectedThumbprint,
+          auto_sign: cryptoScheme !== 0 && autoSign,
+          auto_encrypt: cryptoScheme !== 0 && autoEncrypt,
+          sign_cert_thumbprint: cryptoScheme === 1 ? pgpSelectedFingerprint : cryptoScheme === 2 ? smimeSelectedThumbprint : null,
           auto_decrypt: autoDecrypt,
           auto_verify: autoVerify,
         });
@@ -1189,7 +1205,7 @@ export function AccountModal({
         <details
           className="group rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2.5"
           open={showCryptoSection}
-          onToggle={() => setShowCryptoSection(!showCryptoSection)}
+          onToggle={event => setShowCryptoSection(event.currentTarget.open)}
         >
           <summary className="flex items-center justify-between cursor-pointer select-none text-slate-100 hover:text-slate-50">
             <div className="flex items-center gap-2">
@@ -1211,28 +1227,32 @@ export function AccountModal({
               </div>
 
               <div className="space-y-2 text-[11px] text-slate-300">
-                <p>Импортируйте файл <code className="text-slate-200">.p12</code> или <code className="text-slate-200">.pfx</code> с сертификатом и закрытым ключом.
-                  Сертификат должен содержать ваш email в Subject Alternative Name.</p>
-
+                <p>Личный сертификат с ключом (.p12 или .pfx) будет добавлен в «Личное», сертификат получателя (.cer или .crt) — в «Другие пользователи» текущей учётной записи Windows.</p>
+                <input type="password" autoComplete="new-password" placeholder="Пароль PFX перед выбором файла"
+                  aria-label="Пароль сертификата PFX" value={pfxPassword}
+                  onChange={event => setPfxPassword(event.target.value)}
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5" />
                 <input
                   type="file"
-                  accept=".p12,.pfx"
+                  accept=".p12,.pfx,.cer,.crt"
                   disabled={smimeLoading || isSubmitting}
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
+                    e.target.value = "";
                     setSmimeLoading(true);
                     setSmimeError(null);
                     try {
                       const arrayBuffer = await file.arrayBuffer();
                       const uint8Array = new Uint8Array(arrayBuffer);
-                      await mailApi.importSmimeCertificate(uint8Array, "");
+                      await mailApi.importSmimeCertificate(uint8Array, pfxPassword);
                       // Refresh certificate list
                       const certs = await mailApi.listSmimeCertificates();
                       setSmimeCertificates(certs);
                     } catch (err) {
                       setSmimeError(formatCommandError(err));
                     } finally {
+                      setPfxPassword("");
                       setSmimeLoading(false);
                     }
                   }}
@@ -1245,7 +1265,8 @@ export function AccountModal({
 
                 {smimeCertificates.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="font-medium text-slate-100">Доступные сертификаты:</p>
+                    <p className="font-medium text-slate-100">Сертификат для подписи</p>
+                    <button type="button" onClick={() => setSmimeSelectedThumbprint(null)}>Выбирать автоматически</button>
                     <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
                       {smimeCertificates.map((cert) => (
                         <label
@@ -1259,6 +1280,7 @@ export function AccountModal({
                           <input
                             type="radio"
                             name="smime-cert"
+                            disabled={!cert.has_private_key || cert.email.toLowerCase() !== email.trim().toLowerCase()}
                             checked={smimeSelectedThumbprint === cert.thumbprint}
                             onChange={() => setSmimeSelectedThumbprint(cert.thumbprint)}
                             className="h-3.5 w-3.5 accent-blue-500"
@@ -1267,6 +1289,7 @@ export function AccountModal({
                             <p className="text-slate-100 truncate">{cert.email}</p>
                             <p className="text-[10px] text-slate-400 truncate">
                               {cert.display_name} · истекает {cert.expiry}
+                              <span className="block whitespace-normal break-all font-mono">{cert.thumbprint}</span>
                               {cert.has_private_key ? " · с ключом" : " · только публичный"}
                             </p>
                           </div>
@@ -1288,7 +1311,7 @@ export function AccountModal({
               </div>
 
               <div className="space-y-2 text-[11px] text-slate-300">
-                <p>Импортируйте публичный или секретный ключ из файла <code className="text-slate-200">.asc</code>, <code className="text-slate-200">.gpg</code> или <code className="text-slate-200">.pgp</code> (ASCII-armored или бинарный).</p>
+                <p>Для OpenPGP установите Gpg4win. Сверьте отпечатки и подтвердите доверие в Kleopatra. Импортируйте публичный или секретный ключ из файла <code className="text-slate-200">.asc</code>, <code className="text-slate-200">.gpg</code> или <code className="text-slate-200">.pgp</code> (ASCII-armored или бинарный).</p>
 
                 <input
                   type="file"
@@ -1297,6 +1320,7 @@ export function AccountModal({
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
+                    e.target.value = "";
                     setPgpLoading(true);
                     setPgpError(null);
                     try {
@@ -1321,11 +1345,12 @@ export function AccountModal({
 
                 {pgpKeys.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="font-medium text-slate-100">Доступные ключи:</p>
+                    <p className="font-medium text-slate-100">Ключ для подписи</p>
+                    <button type="button" onClick={() => setPgpSelectedFingerprint(null)}>Выбирать автоматически</button>
                     <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
                       {pgpKeys.map((key) => (
                         <label
-                          key={key.fingerprint}
+                          key={key.fingerprint + key.email}
                           className={`flex items-center gap-2 rounded-md border px-2 py-1.5 transition cursor-pointer ${
                             pgpSelectedFingerprint === key.fingerprint
                               ? "border-blue-500 bg-blue-500/15"
@@ -1335,6 +1360,7 @@ export function AccountModal({
                           <input
                             type="radio"
                             name="pgp-key"
+                            disabled={!key.can_sign || key.email.toLowerCase() !== email.trim().toLowerCase()}
                             checked={pgpSelectedFingerprint === key.fingerprint}
                             onChange={() => setPgpSelectedFingerprint(key.fingerprint)}
                             className="h-3.5 w-3.5 accent-blue-500"
@@ -1342,7 +1368,8 @@ export function AccountModal({
                           <div className="flex-1 min-w-0 text-left">
                             <p className="text-slate-100 truncate">{key.email}</p>
                             <p className="text-[10px] text-slate-400 truncate">
-                              {key.display_name} · {key.fingerprint.slice(0, 16).toUpperCase()}...
+                              {key.display_name}
+                              <span className="block whitespace-normal break-all font-mono">{key.fingerprint.toUpperCase()}</span>
                               {key.has_secret_key ? " · секретный" : " · публичный"}
                               {key.can_sign ? " · подпись" : ""}
                               {key.can_encrypt ? " · шифрование" : ""}
@@ -1415,7 +1442,8 @@ export function AccountModal({
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={autoSign}
+                    disabled={cryptoScheme === 0}
+                    checked={cryptoScheme !== 0 && autoSign}
                     onChange={(e) => setAutoSign(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
                   />
@@ -1426,11 +1454,12 @@ export function AccountModal({
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={autoEncrypt}
+                    disabled={cryptoScheme === 0}
+                    checked={cryptoScheme !== 0 && autoEncrypt}
                     onChange={(e) => setAutoEncrypt(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
                   />
-                  <span className="text-slate-100">Автоматически шифровать исходящие письма (если есть сертификаты получателей)</span>
+                  <span className="text-slate-100">Автоматически шифровать исходящие письма (без подходящих ключей отправка остановится)</span>
                 </label>
 
                 {/* Auto-decrypt */}

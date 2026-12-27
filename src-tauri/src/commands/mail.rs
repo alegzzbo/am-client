@@ -104,8 +104,9 @@ pub async fn redecode_message(
 pub async fn decrypt_message(
     state: State<'_, AppState>,
     message_id: String,
-) -> Result<MessageDetail, CommandError> {
-    state.service.decrypt_message(message_id).await.map_err(Into::into)
+    verify: Option<bool>,
+) -> Result<crate::core::service::OpenedMessage, CommandError> {
+    state.service.decrypt_message(message_id, verify.unwrap_or(true)).await.map_err(Into::into)
 }
 
 #[tauri::command]

@@ -230,7 +230,15 @@ export interface Attachment {
   is_downloaded: boolean;
 }
 
+export interface OpenedMessage {
+  status: MessageCryptoStatus;
+  text_plain: string | null;
+  text_html: string | null;
+  attachments: (OutgoingAttachment & { content_id: string | null })[];
+}
+
 export interface MessageDetail {
+  draft_protection?: ProtectionOptions;
   header: MessageHeader;
   body: MessageBody | null;
   attachments: Attachment[];
@@ -330,6 +338,7 @@ export interface SendEmailRequest {
 }
 
 export interface SaveDraftRequest {
+  protection?: ProtectionOptions;
   account_id: string;
   draft_id?: string | null;
   to: string[];

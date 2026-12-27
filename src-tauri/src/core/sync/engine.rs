@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::core::crypto::{CryptoProviderExt, inspect_and_unprotect};
+use crate::core::crypto::{CryptoProviderExt, MessageCryptoStatus, wire::detect};
 use crate::core::db::Database;
 use crate::core::db::folders::{
     get_folder, recalculate_unread_count, set_folder_special_use, update_folder_sync_state,
@@ -96,6 +96,7 @@ pub async fn sync_folders<I: ImapClient + ?Sized>(
 }
 
 struct PreparedMessage {
+    security: Option<MessageCryptoStatus>,
     remote: RemoteMessage,
     parsed: ParsedEmail,
     attachments: Vec<NewAttachment>,
@@ -125,7 +126,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
     account_id: &str,
     folder_id: &str,
     imap: &mut I,
-    crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
+    _crypto_engine: Option<Arc<dyn CryptoProviderExt>>,
     max_messages: usize,
     options: SyncFolderMessagesOptions<'_>,
 ) -> CoreResult<FolderSyncReport> {
@@ -279,6 +280,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
             for remote in raw_messages {
                 match parse_eml(&remote.raw_rfc822) {
                     Ok(parsed) => ok_list.push(PreparedMessage {
+                        security: detect(&remote.raw_rfc822),
                         remote, attachments: parsed.to_new_attachments(), parsed,
                     }),
                     Err(err) => {
@@ -317,32 +319,6 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
         let folder_name_for_notif = folder.name.clone();
         let folder_type_for_notif = folder.folder_type;
         let validity_to_store = remote_uid_validity.or(folder.uid_validity);
-        // Pre-process crypto inspection outside the transaction (async)
-        let mut crypto_results = Vec::new();
-        for item in &prepared {
-            let result = if let Some(engine) = crypto_engine.as_ref() {
-                let raw_rfc822 = &item.remote.raw_rfc822;
-                match inspect_and_unprotect(engine.as_ref(), raw_rfc822).await {
-                    Ok(unprotected) => {
-                        let crypto_status = unprotected.crypto_status;
-                        Some((
-                            unprotected.parsed.text_plain.clone(),
-                            unprotected.parsed.text_html.clone(),
-                            crypto_status.as_ref().map(|s| s.scheme as i64).unwrap_or(0),
-                            crypto_status.as_ref().map(|s| s.is_signed).unwrap_or(false),
-                            crypto_status.as_ref().map(|s| s.is_encrypted).unwrap_or(false),
-                            crypto_status.as_ref().map(|s| s.signature_state as i64).unwrap_or(0),
-                            crypto_status.as_ref().map(|s| s.summary.clone()).unwrap_or_default(),
-                        ))
-                    }
-                    Err(_) => Some((None, None, 0, false, false, 0, String::new())),
-                }
-            } else {
-                None
-            };
-            crypto_results.push(result);
-        }
-
         let batch_candidates = db
             .with_tx_async(move |tx| {
                 let fallback_now = now_unix_secs();
@@ -352,7 +328,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     .collect();
                 let mut candidates = Vec::new();
 
-                for (idx, item) in prepared.into_iter().enumerate() {
+                for item in prepared {
                     let fallback_ts = item.remote.internal_date_ts.unwrap_or(fallback_now);
                     let mut header = item.parsed.to_upsert_message(
                         acc_id.clone(),
@@ -371,23 +347,30 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     {
                         continue;
                     }
-                    // Apply crypto inspection results
-                    let (text_plain_decrypted, text_html_decrypted, crypto_scheme, is_signed, is_encrypted, signature_state, signature_summary) = crypto_results.get(idx).cloned().flatten().unwrap_or((None, None, 0, false, false, 0, String::new()));
-                    // Update header with crypto info
-                    header.crypto_scheme = crypto_scheme;
-                    header.is_signed = is_signed;
-                    header.is_encrypted = is_encrypted;
-                    header.signature_state = signature_state;
-                    header.signature_summary = signature_summary;
+                    if let Some(info) = &item.security {
+                        header.crypto_scheme = info.scheme as i64;
+                        header.is_signed = info.is_signed;
+                        header.is_encrypted = info.is_encrypted;
+                        header.signature_state = info.signature_state as i64;
+                    }
                     let saved = save_message_full(
                         tx,
                         &header,
                         item.parsed.text_plain.as_deref(),
                         item.parsed.text_html.as_deref(),
-                        text_plain_decrypted.as_deref(),
-                        text_html_decrypted.as_deref(),
+                        None,
+                        None,
                         &item.attachments,
                     )?;
+
+                    if item.security.is_some() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO message_security(message_id, original_mime) VALUES (?1, ?2)",
+                            rusqlite::params![saved.header.id, item.remote.raw_rfc822],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM message_security WHERE message_id = ?1 AND original_mime IS NOT NULL", [&saved.header.id])?;
+                    }
 
                     // Backfilled history is searchable but must not trigger rules or new-mail alerts.
                     if item.remote.uid <= previous_cursor || (full_history && is_initial_sync && (folder.uid_validity.is_none() || uid_validity_reset)) {

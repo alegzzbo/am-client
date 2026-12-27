@@ -164,22 +164,28 @@ export function ComposerPane({
     setShowSignatureMenu(false);
   };
 
-  // Initialize crypto protection from account defaults for new drafts
-  useEffect(() => {
-    if (!draft.protection && (account.auto_sign || account.auto_encrypt)) {
-      const scheme = account.crypto_scheme === 2 ? "smime" : account.crypto_scheme === 1 ? "pgp" : "smime";
-      onUpdateDraft({
-        protection: {
-          scheme,
-          options: {
-            sign: account.auto_sign,
-            encrypt: account.auto_encrypt,
-            sign_cert_thumbprint: account.sign_cert_thumbprint,
-          },
-        } as ProtectionOptions,
-      });
-    }
-  }, [account, draft.protection, onUpdateDraft]);
+  const defaultScheme: "pgp" | "smime" = account.crypto_scheme === 1 ? "pgp" : "smime";
+  const scheme = draft.protection && draft.protection.scheme !== "none" ? draft.protection.scheme : defaultScheme;
+  const protectionFor = (selected: "pgp" | "smime", sign: boolean, encrypt: boolean): Exclude<ProtectionOptions, { scheme: "none" }> => {
+    const key = account.crypto_scheme !== 0 && selected === defaultScheme ? account.sign_cert_thumbprint : null;
+    return selected === "pgp"
+      ? { scheme: "pgp", options: { sign, encrypt, sign_key_fingerprint: key } }
+      : { scheme: "smime", options: { sign, encrypt, sign_cert_thumbprint: key } };
+  };
+  const useDefaults = !draft.protection && account.crypto_scheme !== 0;
+  const protection = draft.protection && draft.protection.scheme !== "none"
+    ? draft.protection
+    : protectionFor(scheme, useDefaults && account.auto_sign, useDefaults && account.auto_encrypt);
+  const options = protection.options;
+  const changeProtection = (next: ProtectionOptions) => {
+    dirtyRef.current = true;
+    onUpdateDraft({ protection: next });
+  };
+  const toggleProtection = (flag: "sign" | "encrypt", enabled: boolean) => {
+    changeProtection(protection.scheme === "smime"
+      ? { scheme: "smime", options: { ...protection.options, [flag]: enabled } }
+      : { scheme: "pgp", options: { ...protection.options, [flag]: enabled } });
+  };
 
   // Debounced auto-save draft into local SQLite & IMAP queue.
   const queueDraftSave = (immediate = false): Promise<string | null> => {
@@ -193,6 +199,7 @@ export function ComposerPane({
       return immediate ? (saving.current ?? Promise.resolve(draft.draftId)) : Promise.resolve(draft.draftId);
     }
     const request: SaveDraftRequest = {
+      protection,
       account_id: account.id,
       draft_id: draft.draftId,
       to: parseRecipientInput(draft.to),
@@ -316,7 +323,7 @@ export function ComposerPane({
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, isSending, draft.to, draft.cc, draft.subject, draft.html]);
+  }, [editor, isSending, draft.to, draft.cc, draft.subject, draft.html, draft.protection, account.id]);
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -368,7 +375,7 @@ export function ComposerPane({
         draft_message_id: draftId,
         attached_message_id: draft.attachedMessage?.id ?? null,
         send_at_ts: scheduledSendAtTs ?? null,
-        protection: draft.protection,
+        protection,
         email: {
           from: fromFormatted,
           to,
@@ -517,95 +524,41 @@ export function ComposerPane({
           </div>
         </div>
 
-        {/* Cryptographic Protection Options (S/MIME / PGP) */}
-        <div className="space-y-2 border-b border-slate-800 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2 text-slate-300 font-medium">
-            <Shield className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Криптографическая защита</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-4">
-            {(() => {
-              const isSmime = draft.protection?.scheme !== "pgp";
-              const opts = draft.protection?.scheme === "smime" ? draft.protection.options :
-                            draft.protection?.scheme === "pgp" ? draft.protection.options :
-                            { sign: false, encrypt: false, sign_cert_thumbprint: undefined, recipient_certs: {} };
-              const smimeOpts = opts as { recipient_certs?: Record<string, string>; sign?: boolean; encrypt?: boolean; sign_cert_thumbprint?: string | null };
-              return (
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={opts.sign ?? false}
-                      onChange={(e) => onUpdateDraft({
-                        protection: {
-                          scheme: isSmime ? "smime" : "pgp",
-                          options: { ...opts, sign: e.target.checked },
-                        },
-                      })}
-                      className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
-                    />
-                    <span className="text-slate-100">Подписать ({isSmime ? "S/MIME" : "PGP"})</span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={opts.encrypt ?? false}
-                      onChange={(e) => onUpdateDraft({
-                        protection: {
-                          scheme: isSmime ? "smime" : "pgp",
-                          options: { ...opts, encrypt: e.target.checked },
-                        },
-                      })}
-                      className="h-3.5 w-3.5 rounded border-slate-600 accent-blue-500"
-                    />
-                    <span className="text-slate-100">Зашифровать ({isSmime ? "S/MIME" : "PGP"})</span>
-                  </label>
-                  {smimeOpts.encrypt && isSmime && (
-                    <div className="flex flex-wrap items-center gap-2 ml-2">
-                      <span className="text-amber-200 text-[10px]">
-                        Требуются сертификаты получателей
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setShowRecipientCertPicker(true)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 transition"
-                        aria-label="Выбрать сертификаты получателей"
-                      >
-                        <span>Сертификаты: </span>
-                        {Object.keys(smimeOpts.recipient_certs ?? {}).length > 0 ? (
-                          Object.entries(smimeOpts.recipient_certs ?? {}).map(([email, thumbprint]) => (
-                            <span key={email} className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200 text-[9px] font-mono">
-                              {email} ({thumbprint.slice(0, 8)}...)
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-slate-500">не выбраны</span>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
+        <div className="flex flex-wrap items-center gap-4 border-b border-slate-800 px-4 py-2 text-xs text-slate-200">
+          <Shield className="h-4 w-4" aria-hidden="true" />
+          <select aria-label="Стандарт защиты письма" value={scheme}
+            className="rounded border border-slate-600 bg-slate-900 px-2 py-1"
+            onChange={event => changeProtection(protectionFor(
+              event.target.value === "pgp" ? "pgp" : "smime", options.sign, options.encrypt,
+            ))}>
+            <option value="smime">S/MIME</option>
+            <option value="pgp">OpenPGP</option>
+          </select>
+          <label className="inline-flex items-center gap-2">
+            <input type="checkbox" checked={options.sign}
+              onChange={event => toggleProtection("sign", event.target.checked)} />
+            Подписать
+          </label>
+          <label className="inline-flex items-center gap-2">
+            <input type="checkbox" checked={options.encrypt}
+              onChange={event => toggleProtection("encrypt", event.target.checked)} />
+            Зашифровать
+          </label>
+          {protection.scheme === "smime" && options.encrypt && (
+            <button type="button" className="text-blue-300 hover:underline"
+              onClick={() => setShowRecipientCertPicker(true)}>
+              Сертификаты получателей ({Object.keys(protection.options.recipient_certs ?? {}).length})
+            </button>
+          )}
+          {options.encrypt && <span className="text-amber-200">Черновик хранится локально без шифрования. Тема видна серверу.{draft.bcc.trim() && " По идентификаторам ключей можно определить получателей скрытой копии."}</span>}
         </div>
 
         <RecipientCertPicker
           isOpen={showRecipientCertPicker}
           onClose={() => setShowRecipientCertPicker(false)}
           smimeCertificates={smimeCertificates}
-          draft={draft}
-          onUpdateDraft={onUpdateDraft as (patch: Partial<{
-            protection?: {
-              scheme?: string;
-              options?: {
-                sign?: boolean;
-                encrypt?: boolean;
-                sign_cert_thumbprint?: string | null;
-                recipient_certs?: Record<string, string>;
-              };
-            };
-          }>) => void}
+          draft={{ ...draft, protection }}
+          onUpdateDraft={patch => { if (patch.protection) changeProtection(patch.protection); }}
         />
         {/* TipTap Formatting Toolbar */}
         <div
@@ -1189,40 +1142,17 @@ function RecipientCertPicker({
     expiry: string;
     has_private_key: boolean;
   }>;
-  draft: {
-    to: string;
-    cc: string;
-    bcc: string;
-    protection?: {
-      scheme?: string;
-      options?: {
-        sign?: boolean;
-        encrypt?: boolean;
-        sign_cert_thumbprint?: string | null;
-        recipient_certs?: Record<string, string>;
-      };
-    };
-  };
-  onUpdateDraft: (patch: Partial<{
-    protection?: {
-      scheme?: string;
-      options?: {
-        sign?: boolean;
-        encrypt?: boolean;
-        sign_cert_thumbprint?: string | null;
-        recipient_certs?: Record<string, string>;
-      };
-    };
-  }>) => void;
+  draft: ComposerDraft;
+  onUpdateDraft: ComposerPaneProps["onUpdateDraft"];
 }) {
-  if (!isOpen) return null;
+  if (!isOpen || draft.protection?.scheme !== "smime") return null;
 
-  const opts = draft.protection?.options ?? { sign: false, encrypt: false, sign_cert_thumbprint: undefined };
-  const recipientEmails = [
+  const opts = draft.protection.options;
+  const recipientEmails = Array.from(new Set([
     ...parseRecipientInput(draft.to),
     ...parseRecipientInput(draft.cc),
     ...parseRecipientInput(draft.bcc),
-  ].filter((email) => email.trim().length > 0);
+  ].map(value => extractEmailAddress(value) || value.trim()).filter(Boolean)));
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4" role="dialog" aria-modal="true" aria-label="Выбор сертификатов получателей">
@@ -1240,7 +1170,7 @@ function RecipientCertPicker({
         </div>
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           <p className="text-[11px] text-slate-400">
-            Для каждого получателя выберите сертификат из хранилища Windows. Сертификат должен содержать email получателя.
+            Клиент подберёт сертификат по адресу получателя. Здесь можно указать конкретный сертификат из хранилища Windows.
           </p>
           {recipientEmails.length === 0 ? (
             <p className="text-amber-300 text-sm">Сначала укажите получателей в полях «Кому», «Копия» или «Скрытая копия».</p>
@@ -1249,7 +1179,7 @@ function RecipientCertPicker({
               {recipientEmails.map((email) => {
                 const selectedThumbprint = opts.recipient_certs?.[email] ?? null;
                 const matchingCerts = smimeCertificates.filter(
-                  (cert) => cert.email.toLowerCase() === email.toLowerCase() && cert.has_private_key === false
+                  (cert) => cert.email.toLowerCase() === email.toLowerCase()
                 );
                 return (
                   <div key={email} className="rounded-lg border border-slate-700 bg-slate-800/50 p-3 space-y-2">
@@ -1282,7 +1212,7 @@ function RecipientCertPicker({
                               })}
                               className="h-3.5 w-3.5 accent-blue-500"
                             />
-                            <span className="text-slate-300 text-sm">Не шифровать для этого получателя</span>
+                            <span className="text-slate-300 text-sm">Выбрать сертификат автоматически</span>
                           </label>
                           {matchingCerts.map((cert) => (
                             <label key={cert.thumbprint} className="inline-flex items-center gap-2 cursor-pointer">

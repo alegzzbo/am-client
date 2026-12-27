@@ -60,7 +60,8 @@ pub fn run() {
 
             let db = Database::open(&db_path)?;
             let secrets = Arc::new(KeyringSecretStore::default());
-            let service = MailService::new(db, secrets, attachments_dir);
+            let mut service = MailService::new(db, secrets, attachments_dir);
+            service.set_crypto_engine(Arc::new(crate::core::crypto::system::SystemCrypto));
             let state = AppState::new(service);
 
             tray::setup_tray(app)?;

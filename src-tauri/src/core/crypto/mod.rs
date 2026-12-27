@@ -182,6 +182,20 @@ pub struct SignatureVerificationResult {
 /// Providers that support these operations should override the methods.
 #[async_trait]
 pub trait CryptoProviderExt: CryptoProvider {
+    async fn encrypt_for(
+        &self, scheme: CryptoScheme, recipients: &[String], data: &[u8], _sender: &str,
+        _certs: &std::collections::BTreeMap<String, String>,
+    ) -> CoreResult<Vec<u8>> {
+        self.encrypt_payload(scheme, recipients, data).await
+    }
+
+    async fn open_payload(
+        &self, scheme: CryptoScheme, data: &[u8], recipient: &str,
+        _sender: Option<&str>, _encrypted: bool,
+    ) -> CoreResult<(Vec<u8>, Option<SignatureState>)> {
+        Ok((self.decrypt(scheme, data, recipient).await?, None))
+    }
+
     /// Creates a detached signature.
     async fn sign_detached(
         &self,
@@ -224,7 +238,7 @@ pub mod engine;
 #[cfg(feature = "crypto-unix")]
 pub use engine::{CryptoEngine, EngineConfig};
 
-/// Windows-specific S/MIME engine using PowerShell and Windows Certificate Store.
+/// Optional file-based engine. The desktop application uses the system provider.
 #[cfg(feature = "crypto-windows")]
 pub mod engine_windows;
 
@@ -235,3 +249,6 @@ pub use engine_windows::{WindowsCryptoEngine, Identity, PgpIdentity};
 pub mod wire;
 
 pub use wire::{ProtectionOptions, ProtectedEmail, SmimeOptions, PgpOptions, WireEngine, inspect_and_unprotect, UnprotectedEmail};
+
+/// System certificate store and GnuPG used by the desktop application.
+pub mod system;

@@ -27,6 +27,7 @@ import type {
   MailRule,
   ManualSyncResult,
   MessageCryptoStatus,
+  OpenedMessage,
   MessageDetail,
   MessageHeader,
   MessageIndexEntry,
@@ -191,8 +192,8 @@ export const mailApi = {
     invoke<ArrayBuffer>("attachment_bytes", { attachmentId, nestedIndex }),
   previewAttachedEmail: (attachmentId: string) =>
     invoke<AttachedEmail>("preview_attached_email", { attachmentId }),
-  decryptMessage: (messageId: string) =>
-    invoke<MessageDetail>("decrypt_message", { messageId }),
+  decryptMessage: (messageId: string, verify = true) =>
+    invoke<OpenedMessage>("decrypt_message", { messageId, verify }),
 
   // Optimistic actions & outgoing send
   sendEmail: (request: SendEmailRequest) =>

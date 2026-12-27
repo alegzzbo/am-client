@@ -483,6 +483,18 @@ WHERE folder_type = 'custom'
   );
 "#,
     },
+    Migration {
+        version: 22,
+        name: "protected_mime_and_draft_options",
+        sql: r#"
+CREATE TABLE message_security (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    original_mime BLOB,
+    draft_options TEXT,
+    local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1))
+);
+"#,
+    },
 ];
 
 /// Applies any pending schema migrations inside exclusive transactions.

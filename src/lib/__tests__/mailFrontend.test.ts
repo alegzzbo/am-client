@@ -71,12 +71,14 @@ test("undo restores the queued sender, draft id, files and receipt request", () 
     mode: "reply", accountId: "a", draftId: null, to: "a@example.org", cc: "", bcc: "",
     subject: "hello", html: "", inReplyTo: null, references: null,
   }, {
+    protection: { scheme: "pgp", options: { sign: true, encrypt: true } },
     account_id: "a", draft_message_id: "m", email: {
       from: "b@example.org", to: ["a@example.org"], cc: [], bcc: [], subject: "hello",
       text_html: "<p>text</p>", attachments: files, read_receipt_to: "b@example.org",
     },
   });
   assert.equal(draft.draftId, "m");
+  assert.deepEqual(draft.protection, { scheme: "pgp", options: { sign: true, encrypt: true } });
   assert.equal(draft.html, "<p>text</p>");
   assert.equal(draft.accountId, "a");
   assert.equal(draft.attachments, files);

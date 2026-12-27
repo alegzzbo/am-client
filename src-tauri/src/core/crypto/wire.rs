@@ -57,43 +57,35 @@
 //! }
 //! ```
 
+use crate::core::crypto::{CryptoProviderExt, CryptoScheme, MessageCryptoStatus, SignatureState};
+use crate::core::smtp::{build_lettre_message, OutgoingEmail};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use lettre::message::header::{ContentTransferEncoding, ContentType};
-use lettre::message::{Mailbox, Message, MultiPart, SinglePart};
-use std::sync::Arc;
-use tracing::debug;
-
-use crate::core::smtp::OutgoingEmail;
-use crate::core::crypto::{CryptoProviderExt, CryptoScheme, MessageCryptoStatus, SignatureState};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// S/MIME protection options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SmimeOptions {
     /// Whether to sign the message.
-    #[serde(default)]
     pub sign: bool,
     /// Whether to encrypt the message.
-    #[serde(default)]
     pub encrypt: bool,
     /// Specific certificate thumbprint for signing (optional, auto-selects by email).
     #[serde(default)]
     pub sign_cert_thumbprint: Option<String>,
     /// Recipient certificates for encryption (optional).
     #[serde(default)]
-    pub recipient_certs: Option<Vec<String>>,
+    pub recipient_certs: Option<BTreeMap<String, String>>,
 }
 
 /// PGP protection options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct PgpOptions {
     /// Whether to sign the message.
-    #[serde(default)]
     pub sign: bool,
     /// Whether to encrypt the message.
-    #[serde(default)]
     pub encrypt: bool,
     /// Specific key fingerprint for signing (optional).
     #[serde(default)]
@@ -102,7 +94,12 @@ pub struct PgpOptions {
 
 /// Unified protection options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "scheme", rename_all = "snake_case")]
+#[serde(
+    tag = "scheme",
+    content = "options",
+    deny_unknown_fields,
+    rename_all = "snake_case"
+)]
 pub enum ProtectionOptions {
     #[default]
     None,
@@ -128,700 +125,544 @@ pub struct WireEngine {
     crypto: Arc<dyn CryptoProviderExt>,
 }
 
+impl ProtectionOptions {
+    pub fn account_default(account: &crate::core::db::models::Account) -> Self {
+        match account.crypto_scheme {
+            1 => Self::Pgp(PgpOptions {
+                sign: account.auto_sign,
+                encrypt: account.auto_encrypt,
+                sign_key_fingerprint: account.sign_cert_thumbprint.clone(),
+            }),
+            2 => Self::Smime(SmimeOptions {
+                sign: account.auto_sign,
+                encrypt: account.auto_encrypt,
+                sign_cert_thumbprint: account.sign_cert_thumbprint.clone(),
+                recipient_certs: None,
+            }),
+            _ => Self::None,
+        }
+    }
+
+    pub fn scheme(&self) -> CryptoScheme {
+        match self {
+            Self::None => CryptoScheme::None,
+            Self::Smime(_) => CryptoScheme::Smime,
+            Self::Pgp(_) => CryptoScheme::Pgp,
+        }
+    }
+
+    pub fn signed(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Smime(o) => o.sign,
+            Self::Pgp(o) => o.sign,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.signed() || self.encrypted()
+    }
+
+    pub fn encrypted(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Smime(o) => o.encrypt,
+            Self::Pgp(o) => o.encrypt,
+        }
+    }
+}
+
 impl WireEngine {
-    /// Creates a new wire engine with the given crypto provider.
     pub fn new(crypto: Arc<dyn CryptoProviderExt>) -> Self {
         Self { crypto }
     }
 
-    /// Protects an outgoing email with the given options.
-    /// Returns the RFC 5322 formatted bytes.
     pub async fn protect(
         &self,
         email: &OutgoingEmail,
-        sender_email: &str,
+        _sender: &str,
         options: ProtectionOptions,
     ) -> Result<ProtectedEmail> {
-        match options {
-            ProtectionOptions::None => {
-                let message = build_lettre_message(email)?;
-                let formatted = message.formatted();
-                Ok(ProtectedEmail {
-                    rfc822_bytes: formatted,
-                    signed: false,
-                    encrypted: false,
-                    scheme: CryptoScheme::None,
-                })
-            }
-            ProtectionOptions::Smime(opts) => {
-                self.protect_smime(email, sender_email, opts).await
-            }
-            ProtectionOptions::Pgp(opts) => {
-                self.protect_pgp(email, sender_email, opts).await
-            }
-        }
-    }
-
-    /// Protects using S/MIME (sign and/or encrypt).
-    async fn protect_smime(
-        &self,
-        email: &OutgoingEmail,
-        sender_email: &str,
-        opts: SmimeOptions,
-    ) -> Result<ProtectedEmail> {
-        // Build the inner message (without crypto)
-        let inner_message = build_lettre_message(email)?;
-        let inner_bytes = inner_message.formatted();
-
-        if opts.sign && opts.encrypt {
-            // Sign then encrypt (S/MIME best practice)
-            let signed = self.smime_sign(&inner_bytes, sender_email, opts.sign_cert_thumbprint.as_deref()).await?;
-            let encrypted = self.smime_encrypt(&signed, &collect_recipients(email)).await?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: encrypted,
-                signed: true,
-                encrypted: true,
-                scheme: CryptoScheme::Smime,
-            })
-        } else if opts.sign {
-            // Detached signature: multipart/signed
-            let signature = self.smime_sign(&inner_bytes, sender_email, opts.sign_cert_thumbprint.as_deref()).await?;
-            let multipart = self.wrap_multipart_signed_smime(&inner_bytes, &signature)?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: multipart,
-                signed: true,
-                encrypted: false,
-                scheme: CryptoScheme::Smime,
-            })
-        } else if opts.encrypt {
-            // Encrypt only: application/pkcs7-mime (enveloped-data)
-            let encrypted = self.smime_encrypt(&inner_bytes, &collect_recipients(email)).await?;
-            let message = self.wrap_application_pkcs7_mime(&encrypted)?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: message,
-                signed: false,
-                encrypted: true,
-                scheme: CryptoScheme::Smime,
-            })
-        } else {
-            // Neither - shouldn't happen
-            Ok(ProtectedEmail {
-                rfc822_bytes: inner_bytes,
+        let message = build_lettre_message(email)?;
+        let formatted = message.formatted();
+        if !options.active() {
+            return Ok(ProtectedEmail {
+                rfc822_bytes: formatted,
                 signed: false,
                 encrypted: false,
                 scheme: CryptoScheme::None,
-            })
+            });
         }
-    }
-
-    /// Protects using PGP (sign and/or encrypt).
-    async fn protect_pgp(
-        &self,
-        email: &OutgoingEmail,
-        sender_email: &str,
-        opts: PgpOptions,
-    ) -> Result<ProtectedEmail> {
-        let inner_message = build_lettre_message(email)?;
-        let inner_bytes = inner_message.formatted();
-
-        if opts.sign && opts.encrypt {
-            // Sign then encrypt (PGP best practice)
-            // In real PGP, you'd create a signed message packet and then encrypt it
-            // For now, just encrypt the message (the signature would be included in a real implementation)
-            let _signature = self.pgp_sign(&inner_bytes, sender_email, opts.sign_key_fingerprint.as_deref()).await?;
-            let encrypted = self.pgp_encrypt(&inner_bytes, &collect_recipients(email)).await?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: encrypted,
-                signed: true,
-                encrypted: true,
-                scheme: CryptoScheme::Pgp,
-            })
-        } else if opts.sign {
-            // Detached signature: multipart/signed with application/pgp-signature
-            let signature = self.pgp_sign(&inner_bytes, sender_email, opts.sign_key_fingerprint.as_deref()).await?;
-            let multipart = self.wrap_multipart_signed_pgp(&inner_bytes, &signature)?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: multipart,
-                signed: true,
-                encrypted: false,
-                scheme: CryptoScheme::Pgp,
-            })
-        } else if opts.encrypt {
-            // Encrypt only: multipart/encrypted with application/pgp-encrypted
-            let encrypted = self.pgp_encrypt(&inner_bytes, &collect_recipients(email)).await?;
-            let armored = String::from_utf8(encrypted)?;
-            let multipart = self.wrap_multipart_encrypted_pgp(&armored)?;
-            Ok(ProtectedEmail {
-                rfc822_bytes: multipart,
-                signed: false,
-                encrypted: true,
-                scheme: CryptoScheme::Pgp,
-            })
-        } else {
-            Ok(ProtectedEmail {
-                rfc822_bytes: inner_bytes,
-                signed: false,
-                encrypted: false,
-                scheme: CryptoScheme::None,
-            })
+        let sender = message
+            .envelope()
+            .from()
+            .ok_or_else(|| anyhow!("Нет адреса отправителя"))?
+            .to_string();
+        let mut recipients = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !recipients.iter().any(|r| r.eq_ignore_ascii_case(&sender)) {
+            recipients.push(sender.clone());
         }
-    }
-
-    // ==================== S/MIME Operations ====================
-
-    /// Creates a detached S/MIME signature.
-    async fn smime_sign(
-        &self,
-        data: &[u8],
-        sender_email: &str,
-        cert_thumbprint: Option<&str>,
-    ) -> Result<Vec<u8>> {
-        self.crypto.sign_detached(CryptoScheme::Smime, data, sender_email, cert_thumbprint).await
-            .map_err(|e| anyhow!(e.to_string()))
-    }
-
-    /// Encrypts data using S/MIME for recipients.
-    async fn smime_encrypt(&self, data: &[u8], recipients: &[String]) -> Result<Vec<u8>> {
-        self.crypto.encrypt_payload(CryptoScheme::Smime, recipients, data).await
-            .map_err(|e| anyhow!(e.to_string()))
-    }
-
-    /// Wraps inner message + detached signature into multipart/signed (S/MIME).
-    fn wrap_multipart_signed_smime(&self, inner: &[u8], signature: &[u8]) -> Result<Vec<u8>> {
-        let boundary = generate_boundary();
-        
-        let mut output = Vec::new();
-        
-        // Headers
-        output.extend_from_slice(b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\"\r\n");
-        output.extend_from_slice(b"MIME-Version: 1.0\r\n\r\n");
-        
-        // Part 1: Inner message
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(inner);
-        if !inner.ends_with(b"\r\n") {
-            output.extend_from_slice(b"\r\n");
-        }
-        
-        // Part 2: Detached signature
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(b"Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n");
-        output.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n");
-        output.extend_from_slice(b"Content-Disposition: attachment; filename=\"smime.p7s\"\r\n\r\n");
-        
-        // Base64 encode signature with line wrapping (76 chars per RFC 2045)
-        let sig_b64 = BASE64.encode(signature);
-        for chunk in sig_b64.as_bytes().chunks(76) {
-            output.extend_from_slice(chunk);
-            output.extend_from_slice(b"\r\n");
-        }
-        
-        // End boundary
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"--\r\n");
-        
-        Ok(output)
-    }
-
-    /// Wraps encrypted data into application/pkcs7-mime message.
-    fn wrap_application_pkcs7_mime(&self, encrypted: &[u8]) -> Result<Vec<u8>> {
-        let mut output = Vec::new();
-        
-        output.extend_from_slice(b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n");
-        output.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n");
-        output.extend_from_slice(b"Content-Disposition: attachment; filename=\"smime.p7m\"\r\n");
-        output.extend_from_slice(b"MIME-Version: 1.0\r\n\r\n");
-        
-        let enc_b64 = BASE64.encode(encrypted);
-        for chunk in enc_b64.as_bytes().chunks(76) {
-            output.extend_from_slice(chunk);
-            output.extend_from_slice(b"\r\n");
-        }
-        
-        Ok(output)
-    }
-
-    // ==================== PGP Operations ====================
-
-    /// Creates a detached PGP signature (ASCII-armored).
-    async fn pgp_sign(
-        &self,
-        data: &[u8],
-        sender_email: &str,
-        key_fingerprint: Option<&str>,
-    ) -> Result<String> {
-        let sig_bytes = self.crypto.sign_detached(CryptoScheme::Pgp, data, sender_email, key_fingerprint).await
-            .map_err(|e| anyhow!(e.to_string()))?;
-        // PGP signatures are ASCII-armored
-        Ok(String::from_utf8(sig_bytes)?)
-    }
-
-    /// Encrypts data using PGP for recipients.
-    async fn pgp_encrypt(&self, data: &[u8], recipients: &[String]) -> Result<Vec<u8>> {
-        self.crypto.encrypt_payload(CryptoScheme::Pgp, recipients, data).await
-            .map_err(|e| anyhow!(e.to_string()))
-    }
-
-    /// Wraps inner message + detached signature into multipart/signed (PGP).
-    fn wrap_multipart_signed_pgp(&self, inner: &[u8], armored_signature: &str) -> Result<Vec<u8>> {
-        let boundary = generate_boundary();
-        
-        let mut output = Vec::new();
-        
-        output.extend_from_slice(b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\"\r\n");
-        output.extend_from_slice(b"MIME-Version: 1.0\r\n\r\n");
-        
-        // Part 1: Inner message
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(inner);
-        if !inner.ends_with(b"\r\n") {
-            output.extend_from_slice(b"\r\n");
-        }
-        
-        // Part 2: Detached signature (ASCII-armored)
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(b"Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n");
-        output.extend_from_slice(b"Content-Transfer-Encoding: 7bit\r\n");
-        output.extend_from_slice(b"Content-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n");
-        output.extend_from_slice(armored_signature.as_bytes());
-        if !armored_signature.ends_with('\n') {
-            output.extend_from_slice(b"\n");
-        }
-        output.extend_from_slice(b"\r\n");
-        
-        // End boundary
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"--\r\n");
-        
-        Ok(output)
-    }
-
-    /// Wraps PGP encrypted data into multipart/encrypted.
-    fn wrap_multipart_encrypted_pgp(&self, armored_encrypted: &str) -> Result<Vec<u8>> {
-        let boundary = generate_boundary();
-        
-        let mut output = Vec::new();
-        
-        output.extend_from_slice(b"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\"\r\n");
-        output.extend_from_slice(b"MIME-Version: 1.0\r\n\r\n");
-        
-        // Part 1: Version header
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(b"Content-Type: application/pgp-encrypted\r\n\r\n");
-        output.extend_from_slice(b"Version: 1\r\n\r\n");
-        
-        // Part 2: Encrypted data (ASCII-armored)
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"\r\n");
-        output.extend_from_slice(b"Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n");
-        output.extend_from_slice(b"Content-Transfer-Encoding: 7bit\r\n");
-        output.extend_from_slice(b"Content-Disposition: attachment; filename=\"encrypted.asc\"\r\n\r\n");
-        output.extend_from_slice(armored_encrypted.as_bytes());
-        if !armored_encrypted.ends_with('\n') {
-            output.extend_from_slice(b"\n");
-        }
-        output.extend_from_slice(b"\r\n");
-        
-        // End boundary
-        output.extend_from_slice(b"--");
-        output.extend_from_slice(&boundary);
-        output.extend_from_slice(b"--\r\n");
-        
-        Ok(output)
-    }
-}
-
-/// Collects all recipients (To, Cc, Bcc) from email.
-fn collect_recipients(email: &OutgoingEmail) -> Vec<String> {
-    let mut recipients = Vec::new();
-    recipients.extend(email.to.iter().cloned());
-    recipients.extend(email.cc.iter().cloned());
-    recipients.extend(email.bcc.iter().cloned());
-    recipients
-}
-
-/// Generates a random MIME boundary.
-fn generate_boundary() -> Vec<u8> {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let bytes: Vec<u8> = (0..30).map(|_| rng.sample(rand::distributions::Alphanumeric)).collect();
-    bytes
-}
-
-/// Builds a `lettre::Message` from an `OutgoingEmail`.
-fn build_lettre_message(email: &OutgoingEmail) -> Result<Message> {
-    if email.to.is_empty() && email.cc.is_empty() && email.bcc.is_empty() {
-        return Err(anyhow!("outgoing email must have at least one recipient"));
-    }
-
-    let from_mb: Mailbox = email
-        .from
-        .trim()
-        .parse()
-        .map_err(|err| anyhow!("invalid From address '{}': {err}", email.from))?;
-
-    let mut builder = Message::builder().from(from_mb).subject(&email.subject);
-
-    for addr in &email.to {
-        let mb: Mailbox = addr
-            .trim()
-            .parse()
-            .map_err(|err| anyhow!("invalid To address '{addr}': {err}"))?;
-        builder = builder.to(mb);
-    }
-    for addr in &email.cc {
-        let mb: Mailbox = addr
-            .trim()
-            .parse()
-            .map_err(|err| anyhow!("invalid Cc address '{addr}': {err}"))?;
-        builder = builder.cc(mb);
-    }
-    for addr in &email.bcc {
-        let mb: Mailbox = addr
-            .trim()
-            .parse()
-            .map_err(|err| anyhow!("invalid Bcc address '{addr}': {err}"))?;
-        builder = builder.bcc(mb);
-    }
-    if let Some(reply_to) = email.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let mb: Mailbox = reply_to
-            .parse()
-            .map_err(|err| anyhow!("invalid Reply-To '{reply_to}': {err}"))?;
-        builder = builder.reply_to(mb);
-    }
-    if let Some(in_reply_to) = email
-        .in_reply_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        builder = builder.in_reply_to(in_reply_to.to_owned());
-    }
-    if let Some(references) = email
-        .references
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        builder = builder.references(references.to_owned());
-    }
-    if let Some(receipt_addr) = email
-        .read_receipt_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let _mb: Mailbox = receipt_addr.parse().map_err(|err| {
-            anyhow!("invalid Disposition-Notification-To '{receipt_addr}': {err}")
-        })?;
-        // Custom header not supported in this simplified builder
-        debug!("Disposition-Notification-To not added in wire module");
-    }
-
-    let plain = email.text_plain.as_deref().filter(|s| !s.is_empty());
-    let html = email.text_html.as_deref().filter(|s| !s.is_empty());
-
-    let message = if email.attachments.is_empty() {
-        match (plain, html) {
-            (Some(p), Some(h)) => builder
-                .multipart(MultiPart::alternative_plain_html(p.to_owned(), h.to_owned()))
-                .map_err(|err| anyhow!("failed to build multipart email: {err}"))?,
-            (Some(p), None) => builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(p.to_owned())
-                .map_err(|err| anyhow!("failed to build plain email: {err}"))?,
-            (None, Some(h)) => builder
-                .header(ContentType::TEXT_HTML)
-                .body(h.to_owned())
-                .map_err(|err| anyhow!("failed to build html email: {err}"))?,
-            (None, None) => builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(String::new())
-                .map_err(|err| anyhow!("failed to build empty email: {err}"))?,
-        }
-    } else {
-        let mut mixed = match (plain, html) {
-            (Some(p), Some(h)) => {
-                MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
-                    p.to_owned(),
-                    h.to_owned(),
-                ))
+        let mut certs = BTreeMap::new();
+        let (scheme, signed, encrypted, key) = match options {
+            ProtectionOptions::Smime(o) => {
+                certs = o.recipient_certs.unwrap_or_default();
+                (
+                    CryptoScheme::Smime,
+                    o.sign,
+                    o.encrypt,
+                    o.sign_cert_thumbprint,
+                )
             }
-            (Some(p), None) => MultiPart::mixed().singlepart(SinglePart::plain(p.to_owned())),
-            (None, Some(h)) => MultiPart::mixed().singlepart(SinglePart::html(h.to_owned())),
-            (None, None) => MultiPart::mixed().singlepart(SinglePart::plain(String::new())),
+            ProtectionOptions::Pgp(o) => {
+                (CryptoScheme::Pgp, o.sign, o.encrypt, o.sign_key_fingerprint)
+            }
+            ProtectionOptions::None => return Err(anyhow!("Не выбрана схема защиты")),
         };
-
-        for att in &email.attachments {
-            let part = file_part(&att.filename, &att.content_type, None, &att.data)?;
-            mixed = mixed.singlepart(part);
+        let (mut outer, mut entity) = split_message(&formatted)?;
+        if signed {
+            let signature = self
+                .crypto
+                .sign_detached(scheme, &entity, &sender, key.as_deref())
+                .await?;
+            entity = wrap_signed(scheme, &entity, &signature)?;
         }
-
-        builder
-            .multipart(mixed)
-            .map_err(|err| anyhow!("failed to build email with attachments: {err}"))?
-    };
-
-    Ok(message)
-}
-
-/// Creates a `SinglePart` attachment (copied from smtp/mod.rs).
-fn file_part(
-    filename: &str,
-    mime: &str,
-    _cid: Option<&str>,
-    data: &[u8],
-) -> Result<SinglePart> {
-    let file = lettre::message::Attachment::new(filename.to_owned());
-    let generic = ContentType::parse("application/octet-stream")
-        .map_err(|e| anyhow!(e.to_string()))?;
-    let kind = mime.split(';').next().unwrap_or_default().trim();
-    if kind.eq_ignore_ascii_case("message/rfc822") || filename.to_ascii_lowercase().ends_with(".eml") {
-        if !data.contains(&0)
-            && std::str::from_utf8(data).is_ok()
-            && data.split(|b| *b == b'\n').all(|line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                line.len() <= 998 && !line.contains(&b'\r')
-            })
-            && data.windows(2).all(|p| (p[0] == b'\r') == (p[1] == b'\n'))
-            && !data.starts_with(b"\n") && !data.ends_with(b"\r")
-        {
-            let encoding = if data.is_ascii() {
-                ContentTransferEncoding::SevenBit
-            } else {
-                ContentTransferEncoding::EightBit
-            };
-            let body = lettre::message::Body::dangerous_pre_encoded(data.to_vec(), encoding);
-            let ct = ContentType::parse("message/rfc822")
-                .map_err(|e| anyhow!(e.to_string()))?;
-            return Ok(file.body(body, ct));
+        if encrypted {
+            let cipher = self
+                .crypto
+                .encrypt_for(scheme, &recipients, &entity, &sender, &certs)
+                .await?;
+            entity = wrap_encrypted(scheme, &cipher)?;
         }
-        return Ok(file.body(data.to_vec(), generic));
-    }
-    Ok(file.body(data.to_vec(), ContentType::parse(mime).unwrap_or(generic)))
-}
-
-/// Inspects a raw message for crypto and verifies/decrypts if possible.
-pub async fn inspect_and_unprotect(
-    crypto: &dyn CryptoProviderExt,
-    raw_message: &[u8],
-) -> Result<UnprotectedEmail> {
-    // Parse the message to detect crypto
-    let parsed = crate::core::mime::parse_eml(raw_message)?;
-    
-    // Extract sender email for verification
-    let sender_email = parsed.from.as_ref().map(|ea| ea.email.clone());
-    
-    // Check for S/MIME
-    let has_smime_sig = parsed.attachments.iter().any(|a| {
-        let ct = a.content_type.to_ascii_lowercase();
-        let name = a.filename.to_ascii_lowercase();
-        ct == "application/pkcs7-signature"
-            || ct == "application/x-pkcs7-signature"
-            || name.ends_with(".p7s")
-    });
-    let has_smime_enc = parsed.attachments.iter().any(|a| {
-        let ct = a.content_type.to_ascii_lowercase();
-        let name = a.filename.to_ascii_lowercase();
-        ct == "application/pkcs7-mime"
-            || ct == "application/x-pkcs7-mime"
-            || name.ends_with(".p7m")
-    });
-
-    // Check for PGP
-    let has_pgp_sig = parsed.attachments.iter().any(|a| {
-        let ct = a.content_type.to_ascii_lowercase();
-        let name = a.filename.to_ascii_lowercase();
-        ct == "application/pgp-signature"
-            || name == "signature.asc"
-            || name.ends_with(".sig")
-    });
-    let has_pgp_enc = parsed.attachments.iter().any(|a| {
-        let ct = a.content_type.to_ascii_lowercase();
-        let name = a.filename.to_ascii_lowercase();
-        ct == "application/pgp-encrypted"
-            || name.ends_with(".pgp")
-            || name.ends_with(".gpg")
-    });
-
-    let mut scheme = CryptoScheme::None;
-    let mut is_signed = false;
-    let mut is_encrypted = false;
-    let mut signature_state = SignatureState::NotSigned;
-    let mut summary = String::new();
-
-    // Handle S/MIME multipart/signed (detached signature)
-    if has_smime_sig {
-        scheme = CryptoScheme::Smime;
-        is_signed = true;
-        
-        // Find the signed content (first part of multipart/signed) and signature
-        if let Some(sig_att) = parsed.attachments.iter().find(|a| {
-            let ct = a.content_type.to_ascii_lowercase();
-            ct == "application/pkcs7-signature"
-                || ct == "application/x-pkcs7-signature"
-                || a.filename.to_ascii_lowercase().ends_with(".p7s")
-        }) {
-            // Get the signed content (first text part)
-            let signed_content = parsed.text_plain.as_deref().unwrap_or("").as_bytes();
-            
-            // Get signature data (base64 decode)
-            if let Ok(sig_data) = BASE64.decode(&sig_att.data) {
-                if let Ok(verify_result) = crypto.verify(CryptoScheme::Smime, signed_content, &sig_data, sender_email.as_deref()).await {
-                    signature_state = verify_result.state;
-                    is_signed = true;
-                    
-                    match verify_result.state {
-                        SignatureState::Valid => {
-                            summary = "S/MIME подпись проверена: ✓ действительна".to_string();
-                        }
-                        SignatureState::Invalid => {
-                            summary = "S/MIME подпись проверена: ✗ недействительна".to_string();
-                        }
-                        SignatureState::Unverified => {
-                            summary = "S/MIME подпись: ? не проверена (нет сертификата)".to_string();
-                        }
-                        SignatureState::NotSigned => {
-                            summary = "S/MIME подпись не найдена".to_string();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Handle S/MIME encrypted (application/pkcs7-mime)
-    if has_smime_enc {
-        scheme = CryptoScheme::Smime;
-        is_encrypted = true;
-        
-        // For decryption we'd need the recipient email
-        // For now, just note it's encrypted
-        if summary.is_empty() {
-            summary = "S/MIME зашифровано (PKCS#7 / .p7m)".to_string();
-        }
-    }
-
-    // Handle PGP multipart/signed
-    if has_pgp_sig {
-        scheme = CryptoScheme::Pgp;
-        is_signed = true;
-        
-        // Find PGP signature
-        if let Some(sig_att) = parsed.attachments.iter().find(|a| {
-            let ct = a.content_type.to_ascii_lowercase();
-            ct == "application/pgp-signature"
-                || a.filename == "signature.asc"
-                || a.filename.to_ascii_lowercase().ends_with(".sig")
-        }) {
-            let signed_content = parsed.text_plain.as_deref().unwrap_or("").as_bytes();
-            
-            if let Ok(verify_result) = crypto.verify(CryptoScheme::Pgp, signed_content, &sig_att.data, sender_email.as_deref()).await {
-                signature_state = verify_result.state;
-                is_signed = true;
-                
-                match verify_result.state {
-                    SignatureState::Valid => {
-                        summary = "OpenPGP подпись проверена: ✓ действительна".to_string();
-                    }
-                    SignatureState::Invalid => {
-                        summary = "OpenPGP подпись проверена: ✗ недействительна".to_string();
-                    }
-                    SignatureState::Unverified => {
-                        summary = "OpenPGP подпись: ? не проверена (нет ключа)".to_string();
-                    }
-                    SignatureState::NotSigned => {
-                        summary = "OpenPGP подпись не найдена".to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // Handle PGP encrypted
-    if has_pgp_enc {
-        scheme = CryptoScheme::Pgp;
-        is_encrypted = true;
-        
-        if summary.is_empty() {
-            summary = "Зашифровано OpenPGP (PGP/MIME)".to_string();
-        }
-    }
-
-    // Try decryption if we have encrypted content and auto-decrypt is implied
-    // Note: Full decryption would require knowing the recipient email
-    // This is handled separately via the decrypt_message command
-
-    let crypto_status = if scheme != CryptoScheme::None {
-        Some(MessageCryptoStatus {
+        outer.extend(entity);
+        Ok(ProtectedEmail {
+            rfc822_bytes: outer,
+            signed,
+            encrypted,
             scheme,
-            is_signed,
-            is_encrypted,
-            signature_state,
-            summary,
         })
-    } else {
-        None
-    };
-
-    Ok(UnprotectedEmail {
-        parsed,
-        crypto_status,
-    })
+    }
 }
 
-/// Unprotected email with optional crypto status.
+// Preserve folded headers and the exact encoded MIME entity, including attachments.
+fn split_message(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("Нет заголовков MIME"))?;
+    let mut outer = Vec::new();
+    let mut inner = Vec::new();
+    let mut content = false;
+    for line in raw[..end + 2].split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            content = line
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"content-"));
+        }
+        if content {
+            inner.extend_from_slice(line);
+        } else {
+            outer.extend_from_slice(line);
+        }
+    }
+    inner.extend_from_slice(&raw[end + 2..]);
+    Ok((outer, inner))
+}
+
+fn boundary() -> String {
+    format!("=_am_{}", uuid::Uuid::new_v4().simple())
+}
+
+fn encoded(data: &[u8]) -> String {
+    let mut result = String::new();
+    for line in BASE64.encode(data).as_bytes().chunks(76) {
+        result.push_str(&String::from_utf8_lossy(line));
+        result.push_str("\r\n");
+    }
+    result
+}
+
+fn armor(data: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(data)?
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n"))
+}
+
+fn wrap_signed(scheme: CryptoScheme, entity: &[u8], signature: &[u8]) -> Result<Vec<u8>> {
+    let b = boundary();
+    let (protocol, hash, name, encoding, body) = if scheme == CryptoScheme::Smime {
+        (
+            "application/pkcs7-signature",
+            "sha-256",
+            "smime.p7s",
+            "base64",
+            encoded(signature),
+        )
+    } else {
+        (
+            "application/pgp-signature",
+            "pgp-sha256",
+            "signature.asc",
+            "7bit",
+            armor(signature)?,
+        )
+    };
+    let mut out = format!("Content-Type: multipart/signed; protocol=\"{protocol}\";\r\n micalg={hash}; boundary=\"{b}\"\r\n\r\n--{b}\r\n").into_bytes();
+    out.extend_from_slice(entity);
+    // The CRLF before a delimiter belongs to that delimiter, never to the signed bytes.
+    out.extend(format!("\r\n--{b}\r\nContent-Type: {protocol}; name=\"{name}\"\r\nContent-Transfer-Encoding: {encoding}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\n{body}\r\n--{b}--\r\n").as_bytes());
+    Ok(out)
+}
+
+fn wrap_encrypted(scheme: CryptoScheme, cipher: &[u8]) -> Result<Vec<u8>> {
+    if scheme == CryptoScheme::Smime {
+        return Ok(format!("Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"smime.p7m\"\r\n\r\n{}", encoded(cipher)).into_bytes());
+    }
+    let b = boundary();
+    Ok(format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\";\r\n boundary=\"{b}\"\r\n\r\n--{b}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--{b}\r\nContent-Type: application/octet-stream; name=\"encrypted.asc\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n{}\r\n--{b}--\r\n", armor(cipher)?).into_bytes())
+}
+
 #[derive(Debug, Clone)]
 pub struct UnprotectedEmail {
     pub parsed: crate::core::mime::ParsedEmail,
-    pub crypto_status: Option<crate::core::crypto::MessageCryptoStatus>,
+    pub crypto_status: Option<MessageCryptoStatus>,
+}
+
+fn is_cms(part: &mail_parser::MessagePart<'_>) -> bool {
+    part.is_content_type("application", "pkcs7-mime")
+        || part.is_content_type("application", "x-pkcs7-mime")
+}
+
+fn status(scheme: CryptoScheme, encrypted: bool, signed: bool) -> MessageCryptoStatus {
+    MessageCryptoStatus {
+        scheme,
+        is_encrypted: encrypted,
+        is_signed: signed,
+        signature_state: if signed {
+            SignatureState::Unverified
+        } else {
+            SignatureState::NotSigned
+        },
+        summary: String::new(),
+    }
+}
+
+pub fn detect(raw: &[u8]) -> Option<MessageCryptoStatus> {
+    let msg = mail_parser::MessageParser::default().parse(raw)?;
+    let root = msg.root_part();
+    if is_cms(&root) {
+        let signed = root
+            .content_type()?
+            .attribute("smime-type")
+            .is_some_and(|v| v.eq_ignore_ascii_case("signed-data"));
+        return Some(status(CryptoScheme::Smime, !signed, signed));
+    }
+    if root.is_content_type("multipart", "encrypted")
+        && root
+            .children()
+            .next()?
+            .is_content_type("application", "pgp-encrypted")
+    {
+        return Some(status(CryptoScheme::Pgp, true, false));
+    }
+    if root.is_content_type("multipart", "signed") {
+        let sig = root.children().nth(1)?;
+        let scheme = if sig.is_content_type("application", "pgp-signature") {
+            CryptoScheme::Pgp
+        } else if sig.is_content_type("application", "pkcs7-signature")
+            || sig.is_content_type("application", "x-pkcs7-signature")
+        {
+            CryptoScheme::Smime
+        } else {
+            return None;
+        };
+        return Some(status(scheme, false, true));
+    }
+    if root.is_content_type("text", "plain") || root.content_type().is_none() {
+        let body = root.decoded();
+        if body.starts_with(b"-----BEGIN PGP MESSAGE-----") {
+            return Some(status(CryptoScheme::Pgp, true, false));
+        }
+        if body.starts_with(b"-----BEGIN PGP SIGNED MESSAGE-----") {
+            return Some(status(CryptoScheme::Pgp, false, true));
+        }
+    }
+    None
+}
+
+pub async fn inspect_and_unprotect(
+    crypto: &dyn CryptoProviderExt,
+    raw: &[u8],
+) -> Result<UnprotectedEmail> {
+    open_message(crypto, raw, "", true).await
+}
+
+pub async fn open_message(
+    crypto: &dyn CryptoProviderExt,
+    raw: &[u8],
+    recipient: &str,
+    verify: bool,
+) -> Result<UnprotectedEmail> {
+    let Some(mut info) = detect(raw) else {
+        return Ok(UnprotectedEmail {
+            parsed: crate::core::mime::parse_eml(raw)?,
+            crypto_status: None,
+        });
+    };
+    // Never assign a verified status to an ambiguous From field.
+    let msg = mail_parser::MessageParser::new()
+        .parse(raw)
+        .ok_or_else(|| anyhow!("Нет заголовков письма"))?;
+    let sender = msg
+        .from()
+        .filter(|addresses| {
+            msg.headers().all_from().count() == 1 && addresses.mailboxes().count() == 1
+        })
+        .and_then(|addresses| addresses.first())
+        .and_then(|mb| mb.address())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut entity = raw.to_vec();
+    for _ in 0..4 {
+        let Some(layer) = detect(&entity) else { break };
+        let msg = mail_parser::MessageParser::default()
+            .parse(&entity)
+            .ok_or_else(|| anyhow!("Некорректный MIME"))?;
+        let root = msg.root_part();
+        if root.is_content_type("multipart", "signed") {
+            let [first, sig] = pair(&root)?;
+            info.is_signed = true;
+            info.signature_state = if verify && sender.is_some() {
+                crypto
+                    .verify(layer.scheme, first.raw(), &sig.decoded(), sender)
+                    .await?
+                    .state
+            } else {
+                SignatureState::Unverified
+            };
+            entity = first.raw().to_vec();
+            break;
+        }
+        let inline = root.is_content_type("text", "plain") || root.content_type().is_none();
+        let data = if root.is_content_type("multipart", "encrypted") {
+            let [_, payload] = pair(&root)?;
+            payload.decoded().into_owned()
+        } else {
+            root.decoded().into_owned()
+        };
+        let (plain, signature) = crypto
+            .open_payload(
+                layer.scheme,
+                &data,
+                recipient,
+                if verify { sender } else { None },
+                layer.is_encrypted,
+            )
+            .await?;
+        if layer.is_encrypted && (!is_cms(&root) || signature.is_none()) {
+            info.is_encrypted = true;
+        }
+        if let Some(state) = signature {
+            if is_cms(&root) && entity == raw {
+                info.is_encrypted = false;
+            }
+            info.is_signed = true;
+            info.signature_state = if verify && sender.is_some() {
+                state
+            } else {
+                SignatureState::Unverified
+            };
+        }
+        if inline {
+            entity = b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+            entity.extend(plain);
+            break;
+        }
+        entity = plain;
+        if signature.is_some() {
+            break;
+        }
+    }
+    let parsed = crate::core::mime::parse_eml_async(entity).await?;
+    Ok(UnprotectedEmail {
+        parsed,
+        crypto_status: Some(info),
+    })
+}
+
+fn pair<'a>(part: &mail_parser::MessagePart<'a>) -> Result<[mail_parser::MessagePart<'a>; 2]> {
+    part.children()
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| anyhow!("Ожидались две части защищённого письма"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_generate_boundary() {
-        let b1 = generate_boundary();
-        let b2 = generate_boundary();
-        assert_eq!(b1.len(), 30);
-        assert_ne!(b1, b2);
+    use crate::core::crypto::{CryptoProvider, SignatureVerificationResult};
+    use crate::core::error::CoreResult;
+
+    // In-memory transport double: exercises MIME boundaries and exact signed bytes
+    // without requiring access to the user's keys or changing the OS trust store.
+    struct TestProvider;
+
+    #[async_trait::async_trait]
+    impl CryptoProvider for TestProvider {
+        async fn inspect_message(
+            &self,
+            _: &crate::core::db::models::MessageDetail,
+        ) -> CoreResult<MessageCryptoStatus> {
+            Ok(MessageCryptoStatus::default())
+        }
+
+        async fn encrypt_payload(
+            &self,
+            _: CryptoScheme,
+            recipients: &[String],
+            data: &[u8],
+        ) -> CoreResult<Vec<u8>> {
+            for addr in [
+                "a@example.org",
+                "b@example.org",
+                "c@example.org",
+                "hidden@example.org",
+            ] {
+                assert!(recipients.iter().any(|r| r == addr));
+            }
+            Ok(BASE64.encode(data).into_bytes())
+        }
+    }
+
+    fn digest(data: &[u8]) -> Vec<u8> {
+        BASE64
+            .encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
+            .into_bytes()
+    }
+
+    #[async_trait::async_trait]
+    impl CryptoProviderExt for TestProvider {
+        async fn sign_detached(
+            &self,
+            _: CryptoScheme,
+            data: &[u8],
+            sender: &str,
+            _: Option<&str>,
+        ) -> CoreResult<Vec<u8>> {
+            assert_eq!(sender, "a@example.org");
+            Ok(digest(data))
+        }
+
+        async fn decrypt(&self, _: CryptoScheme, data: &[u8], _: &str) -> CoreResult<Vec<u8>> {
+            Ok(BASE64.decode(data).expect("mock envelope"))
+        }
+
+        async fn verify(
+            &self,
+            _: CryptoScheme,
+            data: &[u8],
+            signature: &[u8],
+            sender: Option<&str>,
+        ) -> CoreResult<SignatureVerificationResult> {
+            let state = if digest(data) == signature && sender == Some("a@example.org") {
+                SignatureState::Valid
+            } else {
+                SignatureState::Invalid
+            };
+            Ok(SignatureVerificationResult {
+                state,
+                signer_email: None,
+                signer_cert_thumbprint: None,
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mime_roundtrip_preserves_body_headers_attachments_and_signature() {
+        let engine = WireEngine::new(Arc::new(TestProvider));
+        let email = OutgoingEmail {
+            from: "Alice <a@example.org>".into(),
+            to: vec!["Bob <b@example.org>".into()],
+            cc: vec!["c@example.org".into()],
+            bcc: vec!["hidden@example.org".into()],
+            subject: "Example".into(),
+            text_plain: Some("Secret".into()),
+            text_html: Some("<b>Secret</b>".into()),
+            attachments: vec![crate::core::smtp::OutgoingAttachment {
+                filename: "test.bin".into(),
+                content_type: "application/octet-stream".into(),
+                data: vec![0, 255, 42],
+            }],
+            ..Default::default()
+        };
+        for scheme in ["smime", "pgp"] {
+            for (sign, encrypt) in [(true, false), (false, true), (true, true)] {
+                let opts: ProtectionOptions = serde_json::from_value(serde_json::json!({
+                    "scheme":scheme,"options":{"sign":sign,"encrypt":encrypt}
+                }))
+                .unwrap();
+                let bytes = engine
+                    .protect(&email, &email.from, opts)
+                    .await
+                    .unwrap()
+                    .rfc822_bytes;
+                let wire = String::from_utf8_lossy(&bytes);
+                assert!(wire.contains("From: a@example.org"));
+                assert!(wire.contains("Subject: Example"));
+                assert!(!wire.contains("hidden@example.org"));
+                if encrypt {
+                    assert!(!wire.contains("Secret"));
+                }
+                let opened = inspect_and_unprotect(&TestProvider, &bytes).await.unwrap();
+                let status = opened.crypto_status.unwrap();
+                assert_eq!((status.is_signed, status.is_encrypted), (sign, encrypt));
+                assert_eq!(
+                    status.signature_state,
+                    if sign {
+                        SignatureState::Valid
+                    } else {
+                        SignatureState::NotSigned
+                    }
+                );
+                assert_eq!(opened.parsed.text_plain.unwrap().trim(), "Secret");
+                assert!(opened.parsed.text_html.unwrap().contains("<b>Secret</b>"));
+                assert_eq!(opened.parsed.attachments[0].data, [0, 255, 42]);
+                if !encrypt {
+                    let tampered = wire.replacen("Secret", "Edited", 1);
+                    let opened = inspect_and_unprotect(&TestProvider, tampered.as_bytes())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        opened.crypto_status.unwrap().signature_state,
+                        SignatureState::Invalid
+                    );
+                    let skipped = open_message(&TestProvider, &bytes, "", false)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        skipped.crypto_status.unwrap().signature_state,
+                        SignatureState::Unverified
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn test_collect_recipients() {
-        let email = OutgoingEmail {
-            from: "sender@example.com".to_string(),
-            to: vec!["to1@example.com".to_string()],
-            cc: vec!["cc1@example.com".to_string()],
-            bcc: vec!["bcc1@example.com".to_string()],
-            ..Default::default()
-        };
-        let recipients = collect_recipients(&email);
-        assert_eq!(recipients.len(), 3);
-        assert!(recipients.contains(&"to1@example.com".to_string()));
-        assert!(recipients.contains(&"cc1@example.com".to_string()));
-        assert!(recipients.contains(&"bcc1@example.com".to_string()));
+    fn malformed_options_never_downgrade_to_plaintext() {
+        for json in [
+            r#"{"scheme":"pgp","encrypt":true}"#,
+            r#"{"scheme":"smime","options":{"sign":false,"encript":true}}"#,
+            r#"{"scheme":"pgp","options":{}}"#,
+        ] {
+            assert!(serde_json::from_str::<ProtectionOptions>(json).is_err());
+        }
     }
 
     #[test]
@@ -878,6 +719,7 @@ mod tests {
 
         let body = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nHello World\n-----BEGIN PGP SIGNATURE-----\n...\n-----END PGP SIGNATURE-----";
         let detail = MessageDetail {
+            draft_protection: None,
             header: MessageHeader {
                 id: "test-1".to_string(),
                 ..Default::default()
@@ -906,6 +748,7 @@ mod tests {
 
         let body = "-----BEGIN PGP MESSAGE-----\n...\n-----END PGP MESSAGE-----";
         let detail = MessageDetail {
+            draft_protection: None,
             header: MessageHeader {
                 id: "test-1".to_string(),
                 ..Default::default()
@@ -932,6 +775,7 @@ mod tests {
         use crate::core::db::models::{Attachment, MessageBody, MessageDetail, MessageHeader};
 
         let detail = MessageDetail {
+            draft_protection: None,
             header: MessageHeader {
                 id: "test-1".to_string(),
                 ..Default::default()
@@ -967,6 +811,7 @@ mod tests {
         use crate::core::db::models::{Attachment, MessageBody, MessageDetail, MessageHeader};
 
         let detail = MessageDetail {
+            draft_protection: None,
             header: MessageHeader {
                 id: "test-1".to_string(),
                 ..Default::default()
@@ -1002,6 +847,7 @@ mod tests {
         use crate::core::db::models::{MessageBody, MessageDetail, MessageHeader};
 
         let detail = MessageDetail {
+            draft_protection: None,
             header: MessageHeader {
                 id: "test-1".to_string(),
                 ..Default::default()

@@ -253,6 +253,8 @@ pub struct NewAttachment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_protection: Option<crate::core::crypto::ProtectionOptions>,
     pub header: MessageHeader,
     pub body: Option<MessageBody>,
     pub attachments: Vec<Attachment>,

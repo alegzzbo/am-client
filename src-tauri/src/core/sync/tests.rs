@@ -239,7 +239,7 @@ impl SmtpClient for MockSmtpClient {
         Ok(formatted)
     }
 
-    async fn send_email_raw(&self, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+    async fn send_email_raw(&self, _email: &OutgoingEmail, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
         {
             let mut rem = self.fail_remaining.lock().expect("lock");
             if *rem > 0 {
@@ -254,6 +254,7 @@ impl SmtpClient for MockSmtpClient {
 
 fn sample_send() -> SyncAction {
     SyncAction::SendEmail(Box::new(SendEmailPayload {
+        protected_rfc822: None,
         email: OutgoingEmail {
             from: "sender@example.org".into(),
             to: vec!["receiver@example.org".into()],
@@ -775,6 +776,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            protected_rfc822: None,
             email: OutgoingEmail {
                 from: "worker@company.ru".to_owned(),
                 to: vec!["client@example.org".to_owned()],
@@ -1292,6 +1294,7 @@ async fn real_lettre_smtp_client_sends_to_local_loopback_smtp_server() {
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            protected_rfc822: None,
             email: OutgoingEmail {
                 from: "Sender <sender@local.test>".to_owned(),
                 to: vec!["Receiver <receiver@local.test>".to_owned(), "second@local.test".into()],
@@ -1681,6 +1684,7 @@ async fn sent_folder_ranking_and_live_queue_resolution_prefer_outlook_sent() {
     .expect("resolve sent folder from sqlite");
 
     let send_without_hint = SyncAction::SendEmail(Box::new(SendEmailPayload {
+        protected_rfc822: None,
         email: OutgoingEmail {
             from: "outlook@company.ru".to_owned(),
             to: vec!["peer@company.ru".to_owned()],
@@ -1813,6 +1817,7 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
     // 1. Save draft with no recipients -> stripped placeholder To header, queued as sync_draft.
     let v1 = service
         .save_draft(SaveDraftRequest {
+            protection: None,
             account_id: account_id.clone(),
             draft_id: None,
             to: vec![],
@@ -1838,6 +1843,7 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
     // 2. Saving v2 while v1 is still pending supersedes v1 so only one APPEND happens.
     let v2 = service
         .save_draft(SaveDraftRequest {
+            protection: None,
             account_id: account_id.clone(),
             draft_id: Some(v1.header.id.clone()),
             to: vec!["peer@company.ru".to_owned()],
@@ -1941,6 +1947,7 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
     // 4. Updating a synced draft deletes old UID 77 on IMAP and uploads v3.
     let v3 = service
         .save_draft(SaveDraftRequest {
+            protection: None,
             account_id: account_id.clone(),
             draft_id: Some(v2.header.id.clone()),
             to: vec!["peer@company.ru".to_owned()],
@@ -1990,6 +1997,7 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            protected_rfc822: None,
             email: OutgoingEmail {
                 from: "draftuser@company.ru".to_owned(),
                 to: vec!["peer@company.ru".to_owned()],
@@ -2035,4 +2043,52 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
             ("&BCcENQRABD0EPgQyBDgEOgQ4-".to_owned(), 88),
         ]
     );
+}
+
+#[tokio::test]
+async fn missing_crypto_provider_blocks_smtp() {
+    use crate::core::crypto::{ProtectionOptions, PgpOptions};
+    let db = Database::open_in_memory().unwrap();
+    let account = create_test_account(&db, "sender@example.org");
+    let smtp = MockSmtpClient::default();
+    let mut imap = MockImapClient::default();
+    let mut action = sample_send();
+    if let SyncAction::SendEmail(payload) = &mut action {
+        payload.protection = Some(ProtectionOptions::Pgp(PgpOptions {
+            sign: true, encrypt: true, ..Default::default()
+        }));
+    }
+    enqueue_action(&db, &account, &action, None).await.unwrap();
+    let report = process_account_queue_once(
+        &db, &account, &mut imap, &smtp, None,
+        QueueProcessOptions { now_ts: 123, batch_size: 10 }, BackoffConfig::default(),
+    ).await.unwrap();
+    assert_eq!(report.picked_up, 1);
+    assert_eq!(report.completed, 0);
+    assert_eq!(smtp.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn encrypted_draft_keeps_options_and_never_queues_plaintext_append() {
+    use crate::core::crypto::{ProtectionOptions, SmimeOptions};
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::{MailService, SaveDraftRequest};
+    let db = Database::open_in_memory().unwrap();
+    let account_id = create_test_account(&db, "sender@example.org");
+    let tmp = tempfile::tempdir().unwrap();
+    let service = MailService::new(db.clone(), Arc::new(InMemorySecretStore::new()), tmp.path().to_path_buf());
+    let protection = Some(ProtectionOptions::Smime(SmimeOptions {
+        sign: true, encrypt: true, ..Default::default()
+    }));
+    let draft = service.save_draft(SaveDraftRequest {
+        account_id, protection: protection.clone(), draft_id: None, to: vec![], cc: vec![],
+        in_reply_to: None, references: None, subject: "Local".into(),
+        text_plain: Some("Secret".into()), text_html: None,
+    }).await.unwrap();
+    let saved = service.get_message_detail(&draft.header.id).await.unwrap();
+    assert_eq!(saved.draft_protection, protection);
+    let queued: i64 = db.with_conn(|conn| Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sync_queue WHERE action_type = ?1", ["sync_draft"], |r| r.get(0),
+    )?)).unwrap();
+    assert_eq!(queued, 0);
 }

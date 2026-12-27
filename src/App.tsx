@@ -449,11 +449,13 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   const senderId = composer?.accountId ?? activeAccountId;
   const senderAccount = accounts.find(account => account.id === senderId);
 
-  // Fetch S/MIME certificates for the sender account (for recipient encryption)
+  const needsRecipientCerts = composer?.protection
+    ? composer.protection.scheme === "smime" && composer.protection.options.encrypt
+    : Boolean(composer && senderAccount?.crypto_scheme === 2 && senderAccount.auto_encrypt);
   const smimeCertsQuery = useQuery({
     queryKey: ["smimeCertificates", senderAccount?.id],
     queryFn: () => mailApi.listSmimeCertificates(),
-    enabled: tauriReady && Boolean(senderAccount?.id),
+    enabled: tauriReady && Boolean(senderAccount?.id) && needsRecipientCerts,
   });
 
   const foldersQuery = useQuery({
@@ -1360,7 +1362,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       html: applySignatureToDraftHtml("<p></p>", defaultSig),
       inReplyTo: null,
       references: null,
-      protection: { scheme: "none" },
     });
   }, [activeAccount, activeSignatures, openAccountModal, openComposer, showToast]);
 
@@ -1408,7 +1409,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         html: applySignatureToDraftHtml(quoted, defaultSig),
         inReplyTo: orig.message_id_header,
         references: refs || null,
-        protection: { scheme: "none" },
       });
     },
     [activeAccount, activeSignatures, openComposer],
@@ -1442,7 +1442,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         ),
         inReplyTo: null,
         references: null,
-        protection: { scheme: "none" },
       });
     },
     [activeAccount, activeSignatures, openComposer],
@@ -1511,7 +1510,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         html,
         inReplyTo: h.in_reply_to,
         references: h.references_header,
-        protection: { scheme: "none" },
+        protection: detail.draft_protection,
       });
     },
     [openComposer],
@@ -2301,13 +2300,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             onExportEml={(id) => void handleExportEml(id)}
             onAllowImagesForMessage={allowImagesForMessage}
             onAllowImagesForSender={allowImagesForSender}
-            onDecrypt={async (messageId: string) => {
-              try {
-                await mailApi.decryptMessage(messageId);
-              } catch (err) {
-                console.error("Failed to decrypt message:", err);
-              }
-            }}
           />
         )}
       </div>
@@ -2495,7 +2487,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
                 html: applySignatureToDraftHtml("<p></p>", defaultSig),
                 inReplyTo: null,
                 references: null,
-                protection: { scheme: "none" },
               });
             }}
             onClose={closeContactsModal}

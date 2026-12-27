@@ -164,7 +164,7 @@ impl SmtpClient for StubSmtp {
         Ok(b"From: a@b.com\r\nSubject: ok\r\n\r\nhi".to_vec())
     }
 
-    async fn send_email_raw(&self, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+    async fn send_email_raw(&self, _email: &OutgoingEmail, _rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
         Ok(b"From: a@b.com\r\nSubject: ok\r\n\r\nhi".to_vec())
     }
 }
@@ -753,6 +753,7 @@ async fn service_save_draft_pinned_filter_and_thread_listing() {
     // Save draft auto-creates Drafts folder and updates in place on second save.
     let d1 = service
         .save_draft(crate::core::service::SaveDraftRequest {
+            protection: None,
             account_id: acc.id.clone(),
             draft_id: None,
             to: vec!["bob@example.com".to_owned()],
@@ -768,6 +769,7 @@ async fn service_save_draft_pinned_filter_and_thread_listing() {
 
     let d2 = service
         .save_draft(crate::core::service::SaveDraftRequest {
+            protection: None,
             account_id: acc.id.clone(),
             draft_id: Some(d1.header.id.clone()),
             to: vec!["bob@example.com".to_owned()],

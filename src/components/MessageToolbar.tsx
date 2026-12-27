@@ -43,6 +43,7 @@ function ActionMenu({ title, icon: Icon, children, active, label }: {
 }
 
 type Props = ReadingPaneProps & {
+  onDecrypt: () => Promise<void>;
   detail: MessageDetail;
   showHtml: boolean;
   originalColors: boolean;
@@ -80,7 +81,7 @@ export function MessageToolbar({
       <Paperclip size={16}/><span className="wide-label">Как вложение</span>
     </button>
     {detail.header.is_encrypted && (
-      <button type="button" title="Расшифровать" aria-label="Расшифровать" onClick={() => onDecrypt(detail.header.id)}>
+      <button type="button" title="Расшифровать" aria-label="Расшифровать" onClick={() => onDecrypt()}>
         <Unlock size={16}/><span className="wide-label">Расшифровать</span>
       </button>
     )}

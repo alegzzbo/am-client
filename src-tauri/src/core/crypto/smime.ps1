@@ -39,8 +39,9 @@ function Test-MailCertificate($cert, $usage, $extra) {
 $signUsage = [X509KeyUsageFlags]::DigitalSignature -bor [X509KeyUsageFlags]::NonRepudiation
 $encUsage = [X509KeyUsageFlags]::KeyEncipherment -bor [X509KeyUsageFlags]::KeyAgreement
 function Find-Identity($address, $sign) {
+    $selected = if ($sign) { $request.key } else { $request.certs.$address }
     $candidates = @($identities | Where-Object {
-        (Get-MailAddress $_) -eq $address -and (!$sign -or ($_.HasPrivateKey -and (!$request.key -or $_.Thumbprint -eq $request.key))) -and
+        (Get-MailAddress $_) -eq $address -and (!$sign -or $_.HasPrivateKey) -and (!$selected -or $_.Thumbprint -eq $selected) -and
         ($address -ne $request.sender -or $_.HasPrivateKey)
     } | Sort-Object NotAfter -Descending)
     $usage = if ($sign) { $signUsage } else { $encUsage }
@@ -56,11 +57,30 @@ try {
     $data = [Convert]::FromBase64String($request.data)
     if ($request.op -in 'list','sign','encrypt') { $identities = @(Read-Identities) }
     switch ($request.op) {
+        'import' {
+            $problem = 'Не удалось импортировать сертификат. Проверьте формат, пароль и адрес электронной почты.'
+            $kind = [X509Certificate2]::GetCertContentType($data)
+            if ($kind -eq [X509ContentType]::Pfx) {
+                $flags = [X509KeyStorageFlags]::UserKeySet -bor [X509KeyStorageFlags]::PersistKeySet
+                $cert = [X509Certificate2]::new($data, [string]$request.password, $flags)
+                if (!$cert.HasPrivateKey) { throw 'no private key' }
+                $name = 'My'
+            } elseif ($kind -eq [X509ContentType]::Cert) {
+                $cert = [X509Certificate2]::new($data)
+                $name = 'AddressBook'
+            } else { throw 'unsupported format' }
+            if (!(Get-MailAddress $cert)) { throw 'no email' }
+            $store = [X509Store]::new($name,[StoreLocation]::CurrentUser)
+            try {
+                $store.Open([OpenFlags]::ReadWrite)
+                $store.Add($cert)
+            } finally { $store.Close(); $cert.Dispose() }
+        }
         'list' {
-            $result.keys = @(foreach ($c in $identities) {
+            $result['keys'] = @(foreach ($c in $identities) {
                 $addr = Get-MailAddress $c
                 if ($addr) {
-                    @{id=$c.Thumbprint; email=$addr; private=$c.HasPrivateKey; info=($c.GetNameInfo([X509NameType]::SimpleName,$false) + ' · ' + $c.NotAfter.ToString('yyyy-MM-dd'))}
+                    @{thumbprint=$c.Thumbprint; email=$addr; has_private_key=$c.HasPrivateKey; display_name=$c.GetNameInfo([X509NameType]::SimpleName,$false); expiry=$c.NotAfter.ToString('yyyy-MM-dd')}
                 }
             })
         }
@@ -88,6 +108,7 @@ try {
             if ($request.op -eq 'open') {
                 $type = [ContentInfo]::GetContentType($data).Value
                 if ($type -eq '1.2.840.113549.1.7.3') {
+                    if (!$request.allow_decrypt) { throw 'unexpected encrypted data' }
                     $problem = 'Не удалось расшифровать S/MIME. Нужен личный сертификат с соответствующим закрытым ключом.'
                     $cms = [EnvelopedCms]::new()
                     $cms.Decode($data)
@@ -106,6 +127,7 @@ try {
                 if (!$cms.Detached) { throw 'not detached' }
             }
             $result.state = 'unverified'
+            if (!$request.sender) { break }
             if ($cms.SignerInfos.Count -ne 1) { break }
             $signer = $cms.SignerInfos[0]
             $cert = $signer.Certificate
@@ -114,7 +136,9 @@ try {
             if ($signer.DigestAlgorithm.Value -notin '2.16.840.1.101.3.4.2.1','2.16.840.1.101.3.4.2.2','2.16.840.1.101.3.4.2.3') { break }
             try { $cms.CheckSignature($true) }
             catch { $result.state = 'invalid'; break }
-            if ($request.sender -and (Get-MailAddress $cert) -eq $request.sender -and (Test-MailCertificate $cert $signUsage $cms.Certificates)) {
+            if ($request.sender -and (Get-MailAddress $cert) -ne $request.sender) {
+                $result.state = 'invalid'
+            } elseif ($request.sender -and (Test-MailCertificate $cert $signUsage $cms.Certificates)) {
                 $result.state = 'valid'
             }
         }

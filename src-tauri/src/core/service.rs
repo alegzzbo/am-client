@@ -262,6 +262,8 @@ pub struct SearchMessagesRequest {
 /// Input DTO for saving or updating a local draft message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveDraftRequest {
+    #[serde(default)]
+    pub protection: Option<crate::core::crypto::ProtectionOptions>,
     pub account_id: String,
     #[serde(default)]
     pub draft_id: Option<String>,
@@ -278,6 +280,14 @@ pub struct SaveDraftRequest {
     pub text_plain: Option<String>,
     #[serde(default)]
     pub text_html: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct OpenedMessage {
+    pub status: MessageCryptoStatus,
+    pub text_plain: Option<String>,
+    pub text_html: Option<String>,
+    pub attachments: Vec<crate::core::mime::ParsedAttachment>,
 }
 
 /// Attachment metadata plus optional locally cached file bytes.
@@ -988,7 +998,7 @@ impl MailService {
             crypto_scheme: req.crypto_scheme.unwrap_or(existing.crypto_scheme),
             auto_sign: req.auto_sign.unwrap_or(existing.auto_sign),
             auto_encrypt: req.auto_encrypt.unwrap_or(existing.auto_encrypt),
-            sign_cert_thumbprint: req.sign_cert_thumbprint.or(existing.sign_cert_thumbprint),
+            sign_cert_thumbprint: if req.crypto_scheme.is_some() { req.sign_cert_thumbprint } else { existing.sign_cert_thumbprint },
             auto_decrypt: req.auto_decrypt.unwrap_or(existing.auto_decrypt),
             auto_verify: req.auto_verify.unwrap_or(existing.auto_verify),
         };
@@ -1109,11 +1119,14 @@ impl MailService {
             .await
     }
 
-    pub async fn save_draft(&self, req: SaveDraftRequest) -> CoreResult<MessageDetail> {
+    pub async fn save_draft(&self, mut req: SaveDraftRequest) -> CoreResult<MessageDetail> {
         let saved = self
             .db
             .with_tx_async(move |tx| {
                 let account = db_get_account(tx, &req.account_id)?;
+                if req.protection.is_none() && account.crypto_scheme != 0 {
+                    req.protection = Some(crate::core::crypto::ProtectionOptions::account_default(&account));
+                }
                 let drafts_folder = match db_resolve_drafts_folder(tx, &req.account_id)? {
                     Some(f) => f,
                     None => db_upsert_folder(
@@ -1233,7 +1246,7 @@ impl MailService {
                     signature_summary: String::new(),
                 };
 
-                let detail = db_save_message_full(
+                let mut detail = db_save_message_full(
                     tx,
                     &upsert,
                     req.text_plain.as_deref(),
@@ -1249,6 +1262,16 @@ impl MailService {
                     if !superseded.contains(&prev_id) {
                         superseded.push(prev_id);
                     }
+                }
+
+                let local_only = req.protection.as_ref().is_some_and(|o| o.encrypted());
+                tx.execute(
+                    "INSERT OR REPLACE INTO message_security(message_id, draft_options, local_only) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![detail.header.id, req.protection.as_ref().map(serde_json::to_string).transpose()?, local_only],
+                )?;
+                detail.draft_protection = req.protection;
+                if local_only {
+                    return Ok(detail);
                 }
 
                 let sync_action = SyncAction::SyncDraft(Box::new(SyncDraftPayload {
@@ -1275,7 +1298,7 @@ impl MailService {
         Ok(saved)
     }
 
-    pub async fn redecode_message(&self, id: String, charset: String) -> CoreResult<MessageDetail> {
+    async fn fetch_original(&self, id: String) -> CoreResult<(MessageHeader, u32, Vec<u8>)> {
         let (header, folder) = self.db.with_conn_async(move |conn| {
             let header = db_get_message_header(conn, &id)?;
             let folder = db_get_folder(conn, &header.folder_id)?;
@@ -1295,9 +1318,14 @@ impl MailService {
             result?.into_iter().find(|msg| msg.uid == uid)
                 .ok_or_else(|| CoreError::NotFound("Письмо отсутствует на сервере".into()))
         }).await.map_err(|_| CoreError::Imap("Истекло время получения оригинала".into()))??;
+        Ok((header, uid, remote.raw_rfc822))
+    }
+
+    pub async fn redecode_message(&self, id: String, charset: String) -> CoreResult<MessageDetail> {
+        let (header, uid, raw) = self.fetch_original(id).await?;
         let auto = charset == "auto";
         let parsed = tokio::task::spawn_blocking(move ||
-            crate::core::mime::parse_eml_with_charset(&remote.raw_rfc822, Some(&charset))
+            crate::core::mime::parse_eml_with_charset(&raw, Some(&charset))
         ).await??;
         if parsed.message_id_header != header.message_id_header ||
             (parsed.text_plain.is_none() && parsed.text_html.is_none()) {
@@ -1321,34 +1349,57 @@ impl MailService {
         }).await
     }
 
-    pub async fn decrypt_message(&self, id: String) -> CoreResult<MessageDetail> {
-        let detail = self.db.with_conn_async(move |conn| {
-            db_get_message_detail(conn, &id)
+    async fn protected_original(&self, id: String) -> CoreResult<Vec<u8>> {
+        let lookup = id.clone();
+        let cached: Option<Vec<u8>> = self.db.with_conn_async(move |conn| {
+            use rusqlite::OptionalExtension;
+            Ok(conn.query_row(
+                "SELECT original_mime FROM message_security WHERE message_id = ?1 AND original_mime IS NOT NULL",
+                [lookup], |r| r.get(0),
+            ).optional()?)
         }).await?;
-        
-        if detail.header.crypto_scheme == 0 || !detail.header.is_encrypted {
-            return Err(CoreError::InvalidInput("Message is not encrypted".into()));
-        }
-        
-        // Check if we already have decrypted content cached
-        if let Some(body) = &detail.body {
-            if body.text_plain_decrypted.is_some() || body.text_html_decrypted.is_some() {
-                return Ok(detail);
+        if let Some(raw) = cached { return Ok(raw); }
+
+        // Older databases did not preserve the signed octets. Never reconstruct them from text.
+        let (header, uid, raw) = self.fetch_original(id).await?;
+        let raw = tokio::task::spawn_blocking(move || {
+            let parsed = parse_eml(&raw)?;
+            if parsed.message_id_header != header.message_id_header || parsed.from_display != header.from_addr
+                || crate::core::crypto::wire::detect(&raw).is_none() {
+                return Err(CoreError::InvalidInput("Не удалось подтвердить оригинал защищённого письма".into()));
             }
-        }
-        
-        // Get the crypto engine
-        let _engine = self.crypto_engine.as_ref()
-            .ok_or_else(|| CoreError::InvalidInput("No crypto engine available".into()))?;
-        
-        // For now, return the existing detail if we have cached decrypted content
-        // In a full implementation, we would fetch the raw message and decrypt it
-        if detail.body.as_ref().and_then(|b| b.text_plain_decrypted.as_ref()).is_some()
-            || detail.body.as_ref().and_then(|b| b.text_html_decrypted.as_ref()).is_some() {
-            return Ok(detail);
-        }
-        
-        Err(CoreError::InvalidInput("Decrypted content not available. Please sync the message first.".into()))
+            Ok(raw)
+        }).await??;
+        self.db.with_tx_async(move |tx| {
+            let saved = tx.execute(
+                "INSERT OR REPLACE INTO message_security(message_id, original_mime)
+                 SELECT id, ?1 FROM messages WHERE id = ?2 AND folder_id = ?3 AND remote_uid = ?4",
+                rusqlite::params![raw, header.id, header.folder_id, uid],
+            )?;
+            if saved != 1 {
+                return Err(CoreError::Sync("Письмо перемещено или удалено".into()));
+            }
+            Ok(raw)
+        }).await
+    }
+
+    pub async fn decrypt_message(&self, id: String, verify: bool) -> CoreResult<OpenedMessage> {
+        let engine = self.crypto_engine.as_ref()
+            .ok_or_else(|| CoreError::InvalidInput("Нет криптопровайдера".into()))?;
+        let detail = self.get_message_detail(&id).await?;
+        let account_id = detail.header.account_id;
+        let account = self.db.with_conn_async(move |conn| db_get_account(conn, &account_id)).await?;
+        let raw = self.protected_original(id).await?;
+        let opened = crate::core::crypto::wire::open_message(engine.as_ref(), &raw, &account.email, verify)
+            .await.map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        let status = opened.crypto_status.ok_or_else(|| CoreError::InvalidInput(
+            "Формат защищённого письма не поддерживается".into()))?;
+        Ok(OpenedMessage {
+            status,
+            text_plain: opened.parsed.text_plain,
+            text_html: opened.parsed.text_html,
+            attachments: opened.parsed.attachments,
+        })
     }
 
     pub async fn get_attachment(&self, attachment_id: &str) -> CoreResult<AttachmentPayload> {
@@ -1456,7 +1507,28 @@ impl MailService {
             });
         }
         // Validate addresses & MIME structure eagerly before enqueueing.
-        let _ = build_lettre_message(&req.email)?;
+        let sender = build_lettre_message(&req.email)?.envelope().from().map(ToString::to_string);
+        let account_id = req.account_id.clone();
+        let account = self.db.with_conn_async(move |conn| db_get_account(conn, &account_id)).await?;
+        if req.protection.is_none() && account.crypto_scheme != 0 {
+            req.protection = Some(crate::core::crypto::ProtectionOptions::account_default(&account));
+        }
+        let mut protected_rfc822 = None;
+        if let Some(options) = req.protection.as_ref().filter(|o| o.active()) {
+            use base64::Engine;
+            if !sender.is_some_and(|s| s.eq_ignore_ascii_case(&account.email)) {
+                return Err(CoreError::InvalidInput("Отправитель не совпадает с адресом защищённого ящика".into()));
+            }
+            let provider = self.crypto_engine.clone().ok_or_else(||
+                CoreError::InvalidInput("Защита почты недоступна. Отправка остановлена.".into()))?;
+            let protected = crate::core::crypto::WireEngine::new(provider)
+                .protect(&req.email, &req.email.from, options.clone())
+                .await.map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+            protected_rfc822 = Some(base64::engine::general_purpose::STANDARD.encode(protected.rfc822_bytes));
+            req.email.text_plain = None;
+            req.email.text_html = None;
+            req.email.attachments.clear();
+        }
 
         let acc_id = req.account_id.clone();
         let draft_to_supersede = req.draft_message_id.clone();
@@ -1473,6 +1545,7 @@ impl MailService {
             .await?;
 
         let action = SyncAction::SendEmail(Box::new(SendEmailPayload {
+            protected_rfc822,
             email: req.email,
             draft_message_id: req.draft_message_id,
             sent_folder_remote,
@@ -2146,6 +2219,7 @@ impl MailService {
                        AND f.folder_type = 'drafts'
                        AND m.remote_uid IS NULL
                        AND m.awaiting_move = 0
+                       AND NOT EXISTS (SELECT 1 FROM message_security s WHERE s.message_id = m.id AND s.local_only = 1)
                        AND NOT EXISTS (
                            SELECT 1 FROM sync_queue q
                            WHERE q.account_id = m.account_id
@@ -2604,6 +2678,15 @@ impl MailService {
 
     pub async fn export_message_eml(&self, message_id: &str) -> CoreResult<ExportedEml> {
         let detail = self.get_message_detail(message_id).await?;
+        if detail.header.crypto_scheme != 0 {
+            let data = self.protected_original(message_id.to_owned()).await?;
+            return Ok(ExportedEml {
+                filename: crate::core::export::suggested_eml_filename(&detail.header),
+                content_type: "message/rfc822".into(),
+                size_bytes: data.len(),
+                data,
+            });
+        }
         let mut loaded_attachments = Vec::new();
         for att in &detail.attachments {
             let bytes = self.get_attachment(&att.id).await?.bytes.ok_or_else(|| {
@@ -3155,6 +3238,17 @@ impl MailService {
         message_id: &str,
     ) -> CoreResult<MessageCryptoStatus> {
         let detail = self.get_message_detail(message_id).await?;
+        let h = &detail.header;
+        if h.crypto_scheme != 0 && (h.is_signed || h.is_encrypted) {
+            use crate::core::crypto::{CryptoScheme, SignatureState};
+            return Ok(MessageCryptoStatus {
+                scheme: if h.crypto_scheme == 1 { CryptoScheme::Pgp } else { CryptoScheme::Smime },
+                is_signed: h.is_signed,
+                is_encrypted: h.is_encrypted,
+                signature_state: if h.is_signed {SignatureState::Unverified} else {SignatureState::NotSigned},
+                summary: String::new(),
+            });
+        }
         PassiveCryptoProvider.inspect_message(&detail).await
     }
 
@@ -3181,10 +3275,18 @@ impl MailService {
             )));
         }
 
-        let parsed = tokio::task::spawn_blocking(move || parse_eml(&raw_bytes)).await??;
+        let (parsed, security, raw_bytes) = tokio::task::spawn_blocking(move || {
+            parse_eml(&raw_bytes).map(|p| (p, crate::core::crypto::wire::detect(&raw_bytes), raw_bytes))
+        }).await??;
         let fallback_ts = parsed.date_ts.unwrap_or_else(now_unix_secs);
         let mut upsert =
             parsed.to_upsert_message(&acc, &folder.id, None, false, false, false, fallback_ts)?;
+        if let Some(info) = &security {
+            upsert.crypto_scheme = info.scheme as i64;
+            upsert.is_signed = info.is_signed;
+            upsert.is_encrypted = info.is_encrypted;
+            upsert.signature_state = info.signature_state as i64;
+        }
         // Generate an explicit local ID so multiple imported .eml files don't collide on NULL remote_uid.
         upsert.id = Some(Uuid::new_v4().to_string());
 
@@ -3216,7 +3318,7 @@ impl MailService {
         let text_html = parsed.text_html;
         self.db
             .with_tx_async(move |tx| {
-                db_save_message_full(
+                let detail = db_save_message_full(
                     tx,
                     &upsert,
                     text_plain.as_deref(),
@@ -3224,7 +3326,14 @@ impl MailService {
                     None,
                     None,
                     &attachments,
-                )
+                )?;
+                if security.is_some() {
+                    tx.execute(
+                        "INSERT INTO message_security(message_id, original_mime) VALUES (?1, ?2)",
+                        rusqlite::params![detail.header.id, raw_bytes],
+                    )?;
+                }
+                Ok(detail)
             })
             .await
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::time::{timeout, Duration};
 use tracing::{debug, warn};
 
-use crate::core::crypto::{CryptoProviderExt, ProtectionOptions, WireEngine};
+use crate::core::crypto::{CryptoProviderExt, WireEngine};
 use crate::core::db::Database;
 use crate::core::db::folders::{
     SentFolderCandidate, get_folder, is_primary_sent_scope, list_sent_folder_stats,
@@ -324,45 +324,42 @@ where
 {
     match action {
         SyncAction::SendEmail(payload) => {
-            let use_crypto = matches!(
-                payload.protection.as_ref(),
-                Some(ProtectionOptions::Smime(o)) if o.sign || o.encrypt
-            ) || matches!(
-                payload.protection.as_ref(),
-                Some(ProtectionOptions::Pgp(o)) if o.sign || o.encrypt
-            );
-
-            let formatted_rfc822 = match (use_crypto, payload.protection.clone(), crypto_engine) {
-                (true, Some(protection), Some(engine)) => {
-                    let sender_email = payload.email.from.trim().to_string();
-                    let wire = WireEngine::new(engine);
-                    let protected_email = wire
-                        .protect(&payload.email, &sender_email, protection)
-                        .await
-                        .map_err(|e| CoreError::Sync(e.to_string()))?;
-                    let bytes = protected_email.rfc822_bytes;
-                    timeout(Duration::from_secs(90), smtp.send_email_raw(&bytes))
-                        .await
-                        .map_err(|_| {
-                            CoreError::DeliveryUnknown(
-                                "SMTP не подтвердил отправку. Проверьте доставку перед повторной отправкой."
-                                    .into(),
-                            )
-                        })??;
-                    bytes
+            let protected = match (payload.protected_rfc822, payload.protection) {
+                (Some(encoded), Some(options)) if options.active() => {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+                        .map_err(|_| CoreError::InvalidInput("Повреждено защищённое письмо".into()))?;
+                    let valid = crate::core::crypto::wire::detect(&bytes).is_some_and(|info| {
+                        info.scheme == options.scheme() && info.is_encrypted == options.encrypted()
+                            && (info.is_encrypted || info.is_signed)
+                    });
+                    if !valid {
+                        return Err(CoreError::InvalidInput("Защита письма не соответствует параметрам отправки".into()));
+                    }
+                    Some(bytes)
                 }
-                _ => {
-                    // Use send_email for non-protected mail so lettre keeps Bcc in the SMTP envelope.
-                    timeout(Duration::from_secs(90), smtp.send_email(&payload.email))
-                        .await
-                        .map_err(|_| {
-                            CoreError::DeliveryUnknown(
-                                "SMTP не подтвердил отправку. Проверьте доставку перед повторной отправкой."
-                                    .into(),
-                            )
-                        })??
+                (Some(_), _) => return Err(CoreError::InvalidInput("Не указана защита письма".into())),
+                (None, Some(options)) if options.active() => {
+                    let engine = crypto_engine.ok_or_else(|| CoreError::InvalidInput(
+                        "Защита почты недоступна. Отправка остановлена.".into()))?;
+                    let protected = WireEngine::new(engine)
+                        .protect(&payload.email, &payload.email.from, options)
+                        .await.map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+                    Some(protected.rfc822_bytes)
                 }
+                _ => None,
             };
+
+            let formatted_rfc822 = timeout(Duration::from_secs(90), async {
+                if let Some(bytes) = protected {
+                    smtp.send_email_raw(&payload.email, &bytes).await?;
+                    Ok(bytes)
+                } else {
+                    smtp.send_email(&payload.email).await
+                }
+            }).await.map_err(|_| CoreError::DeliveryUnknown(
+                "SMTP не подтвердил отправку. Проверьте доставку перед повторной отправкой.".into()
+            ))??;
 
             let mut copy_error = None;
 
@@ -548,6 +545,7 @@ where
                 return Ok(());
             };
             if folder.folder_type != FolderType::Drafts
+                || detail.draft_protection.as_ref().is_some_and(|o| o.encrypted())
                 || detail.header.remote_uid.is_some()
                 || detail.header.message_id_header.as_deref() != Some(expected_id.as_str())
             {

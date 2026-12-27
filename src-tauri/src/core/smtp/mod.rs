@@ -134,7 +134,7 @@ pub trait SmtpClient: Send + Sync {
     /// Sends an email and returns its formatted RFC 5322 bytes (useful for IMAP `APPEND` to Sent).
     async fn send_email(&self, email: &OutgoingEmail) -> CoreResult<Vec<u8>>;
     /// Sends pre-formatted RFC 5322 bytes (for crypto-protected messages).
-    async fn send_email_raw(&self, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>>;
+    async fn send_email_raw(&self, email: &OutgoingEmail, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>>;
 }
 
 pub(crate) fn file_part(
@@ -421,49 +421,9 @@ impl SmtpClient for LettreSmtpClient {
         Ok(formatted)
     }
 
-    async fn send_email_raw(&self, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
-        // Parse envelope (sender/recipients) from raw message using mail_parser
-        let parsed = mail_parser::MessageParser::default()
-            .parse(rfc822_bytes)
-            .ok_or_else(|| CoreError::Smtp("Failed to parse raw message for envelope".into()))?;
-        
-        // Extract sender - need to match Address::Mailbox variant
-        let from: String = parsed.from()
-            .and_then(|addrs| addrs.iter().next())
-            .and_then(|a| match a {
-                mail_parser::Address::Mailbox(mb) => mb.address(),
-                mail_parser::Address::Group(_) => None,
-            })
-            .map(|s| s.to_string())
-            .ok_or_else(|| CoreError::Smtp("No sender address in raw message".into()))?;
-        
-        // Extract recipients (to, cc, bcc)
-        let mut recipients = Vec::new();
-        for addrs in [parsed.to(), parsed.cc(), parsed.bcc()].into_iter().flatten() {
-            for addr in addrs.iter() {
-                if let mail_parser::Address::Mailbox(mb) = addr {
-                    if let Some(a) = mb.address() {
-                        recipients.push(a.to_string());
-                    }
-                }
-            }
-        }
-        
-        if recipients.is_empty() {
-            return Err(CoreError::Smtp("No recipients in raw message".into()));
-        }
-        
-        // Build envelope
-        let sender_addr: lettre::address::Address = from.parse()
-            .map_err(|e| CoreError::Smtp(format!("Invalid sender: {e}")))?;
-        let recip_addrs: Vec<lettre::address::Address> = recipients.iter()
-            .map(|r| r.parse())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CoreError::Smtp(format!("Invalid recipient: {e}")))?;
-        let envelope = lettre::address::Envelope::new(Some(sender_addr), recip_addrs)
-            .map_err(|e| CoreError::Smtp(format!("Invalid envelope: {e}")))?;
-        
-        // Send using send_raw with envelope
+    async fn send_email_raw(&self, email: &OutgoingEmail, rfc822_bytes: &[u8]) -> CoreResult<Vec<u8>> {
+        // Bcc recipients exist only in the original SMTP envelope.
+        let envelope = build_lettre_message(email)?.envelope().clone();
         let response = self
             .transport
             .send_raw(&envelope, rfc822_bytes)

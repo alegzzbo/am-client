@@ -410,6 +410,7 @@ pub fn save_message_full(
     };
 
     Ok(MessageDetail {
+        draft_protection: None,
         header,
         body,
         attachments: saved_attachments,
@@ -473,7 +474,12 @@ pub fn get_message_detail(conn: &Connection, message_id: &str) -> CoreResult<Mes
     let header = get_message_header(conn, message_id)?;
     let body = get_message_body(conn, message_id)?;
     let attachments = list_attachments(conn, message_id)?;
+    let options: Option<String> = conn.query_row(
+        "SELECT draft_options FROM message_security WHERE message_id = ?1 AND draft_options IS NOT NULL",
+        [message_id], |row| row.get(0),
+    ).optional()?;
     Ok(MessageDetail {
+        draft_protection: options.as_deref().map(serde_json::from_str).transpose()?,
         header,
         body,
         attachments,

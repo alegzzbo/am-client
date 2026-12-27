@@ -25,6 +25,7 @@ export function undoDraft(draft: ComposerDraft, sent: SendEmailRequest): Compose
   return {
     ...draft,
     accountId: sent.account_id,
+    protection: sent.protection ?? draft.protection,
     draftId: sent.draft_message_id ?? draft.draftId,
     html: sent.email.text_html ?? draft.html,
     attachments: sent.email.attachments,
