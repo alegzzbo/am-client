@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod core;
 pub mod tray;
+pub mod window_state;
 
 use std::sync::Arc;
 
@@ -62,14 +63,27 @@ pub fn run() {
             let secrets = Arc::new(KeyringSecretStore::default());
             let mut service = MailService::new(db, secrets, attachments_dir);
             service.set_crypto_engine(Arc::new(crate::core::crypto::system::SystemCrypto));
-            let state = AppState::new(service);
-
-            tray::setup_tray(app)?;
-            if std::env::args_os().any(|arg| arg == "--tray") {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.hide()?;
+            match service.recover_interrupted_queue() {
+                Ok(recovered) if recovered.requeued_actions > 0 || recovered.failed_sends > 0 => {
+                    tracing::warn!(
+                        requeued_actions = recovered.requeued_actions,
+                        failed_sends = recovered.failed_sends,
+                        "recovered interrupted sync_queue entries on startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to recover interrupted sync_queue entries");
                 }
             }
+            let state = AppState::new(service, data_dir.join("window-state.json"));
+            app.manage(state.clone());
+
+            tray::setup_tray(app)?;
+            window_state::restore_main_window(
+                app.handle(),
+                std::env::args_os().any(|arg| arg == "--tray"),
+            );
 
             let worker_service = Arc::clone(&state.service);
             let worker_sink = Arc::new(TauriEventSink::new(app.handle().clone()));
@@ -82,7 +96,6 @@ pub fn run() {
             );
             state.set_worker(worker_handle);
 
-            app.manage(state);
             info!(db = %db_path.display(), "AM Client backend initialized");
             Ok(())
         })
@@ -90,6 +103,7 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
+            window_state::handle_main_window_event(window, event);
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if !state.is_quitting() {

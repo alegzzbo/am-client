@@ -1,5 +1,5 @@
 import { extractEmailAddress, parseAddressJson } from "./searchUtils.ts";
-import type { ComposerDraft, MessageDetail, MessageHeader, SendEmailRequest } from "../types/mail";
+import type { ComposerDraft, MessageDetail, MessageHeader, SendEmailRequest, SyncStatusSummary } from "../types/mail";
 
 export type ReplyScope = "all" | "sender";
 
@@ -249,4 +249,17 @@ export function resolveToolbarReadToggle(
     title: "Отметить непрочитанным",
     shortLabel: "Непрочитано",
   };
+}
+
+export function hasActiveOutgoingSend(
+  syncStatus: Pick<SyncStatusSummary, "items"> | null | undefined,
+  nowUnixSecs: number = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!syncStatus) return false;
+  return syncStatus.items.some((item) => {
+    if (item.action_type !== "send_email") return false;
+    if (item.status === "in_progress") return true;
+    if (item.status !== "pending") return false;
+    return item.next_retry_at === null || item.next_retry_at <= nowUnixSecs + 65;
+  });
 }

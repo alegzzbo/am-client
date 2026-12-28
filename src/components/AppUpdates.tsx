@@ -2,15 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { formatCommandError, isTauriRuntime, mailApi } from "../lib/tauriApi";
+import { hasActiveOutgoingSend } from "../lib/reader";
 import { useMailStore } from "../store/useMailStore";
+import type { SyncStatusSummary } from "../types/mail";
 
-export function AppUpdates() {
+export function AppUpdates({
+  syncStatus,
+  isSending = false,
+}: {
+  syncStatus?: SyncStatusSummary;
+  isSending?: boolean;
+}) {
   const [version, setVersion] = useState("");
   const [available, setAvailable] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState("");
   const running = useRef(false);
   const editing = useMailStore(s => Boolean(s.composer));
+  const hasUndoSend = useMailStore(s => Boolean(s.pendingUndoSend));
+  const sendingActive = Boolean(isSending) || hasUndoSend || hasActiveOutgoingSend(syncStatus);
+  const blocked = editing || sendingActive;
 
   async function check(manual: boolean, install: string | null = null) {
     if (running.current) return;
@@ -45,7 +56,7 @@ export function AppUpdates() {
       onClick={() => void check(true)}>
       <RefreshCw size={11}/> {busy || ("Обновления · " + version)}
     </button>
-    {available && !busy && <button type="button" disabled={editing}
+    {available && !busy && <button type="button" disabled={blocked}
       className="mt-1 flex w-full items-center justify-center gap-1 rounded bg-blue-600 px-2 py-1.5 text-white disabled:bg-slate-800"
       onClick={() => {
         if (window.confirm("Установить AM Client " + available + "? Приложение будет перезапущено.")) {
@@ -54,7 +65,13 @@ export function AppUpdates() {
       }}>
       <Download size={13}/> Установить {available}
     </button>}
-    {editing && available && <p>Перед установкой закройте редактор письма.</p>}
+    {available && blocked && (
+      <p>
+        {sendingActive
+          ? "Дождитесь завершения отправки письма перед установкой обновления."
+          : "Перед установкой закройте редактор письма."}
+      </p>
+    )}
     {notice && <p role="status" className="mt-1 break-words text-slate-300">{notice}</p>}
   </div>;
 }

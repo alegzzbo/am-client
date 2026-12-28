@@ -71,9 +71,12 @@ use crate::core::db::quick_actions::{
 };
 use crate::core::db::search::{parse_search_query, search_messages as db_search_messages};
 use crate::core::db::sync_queue::{
+    InterruptedQueueRecovery,
     cancel_pending_sync_item as db_cancel_pending_sync_item,
+    count_active_outgoing_emails as db_count_active_outgoing_emails,
     enqueue_sync_action as db_enqueue_sync_action,
     get_sync_item as db_get_sync_item, list_sync_items as db_list_sync_items,
+    recover_interrupted_sync_items as db_recover_interrupted_sync_items,
     supersede_pending_draft_syncs as db_supersede_pending_draft_syncs,
     supersede_pending_set_read as db_supersede_pending_set_read,
 };
@@ -2069,6 +2072,17 @@ impl MailService {
     // -------------------------------------------------------------------------
     // Sync Status, Queue Processing & Manual Sync
     // -------------------------------------------------------------------------
+
+    pub async fn active_outgoing_email_count(&self) -> CoreResult<usize> {
+        let due_before = now_unix_secs().saturating_add(65);
+        self.db
+            .with_conn_async(move |conn| db_count_active_outgoing_emails(conn, due_before))
+            .await
+    }
+
+    pub fn recover_interrupted_queue(&self) -> CoreResult<InterruptedQueueRecovery> {
+        self.db.with_tx(db_recover_interrupted_sync_items)
+    }
 
     pub async fn get_sync_status(&self, account_id: &str) -> CoreResult<SyncStatusSummary> {
         let acc_id = account_id.to_owned();

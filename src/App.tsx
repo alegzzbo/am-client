@@ -2132,6 +2132,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             ? undefined : activeSyncProgress}
           syncStatus={syncStatusQuery.data}
           isSyncing={syncNowMut.isPending && syncNowMut.variables === activeAccountId}
+          isSending={sendEmailMut.isPending}
           onSelectAccount={setActiveAccount}
           onDropMessages={(raw, folderId) => {
             const target = folders.find(folder => folder.id === folderId);

@@ -44,7 +44,7 @@ test("settings import validates file type, profile ports and required sections",
 });
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
-import { buildReplyRecipients, finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveAutoMarkRead, resolveEscapeAction, resolveToolbarReadToggle, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { buildReplyRecipients, finishDraft, hasActiveOutgoingSend, hasCalendarData, messageFromWindow, readDelay, resolveAutoMarkRead, resolveEscapeAction, resolveToolbarReadToggle, shouldOpenSeparate, undoDraft } from "../reader.ts";
 import { useMailStore } from "../../store/useMailStore.ts";
 
 test("cancel waits for the first autosave and discards its draft without another save", async () => {
@@ -1623,4 +1623,48 @@ test("read/unread helpers handle keepPreviousData, stale cache, and thread mode 
   assert.ok(listSrc.includes("entry.hasUnreadInThread"));
   assert.ok(listSrc.includes("entry.unreadMessageIds"));
   assert.ok(listSrc.includes("expandBulkReadIds("));
+});
+
+test("hasActiveOutgoingSend detects transmitting and due sends without blocking future scheduled mail", () => {
+  const now = 1_700_000_000;
+  const item = (
+    action_type: string,
+    status: "pending" | "in_progress" | "completed" | "failed",
+    next_retry_at: number | null,
+  ) => ({
+    id: "q",
+    account_id: "a",
+    action_type,
+    payload_json: "{}",
+    status,
+    retry_count: 0,
+    last_error: null,
+    next_retry_at,
+    created_at: now,
+  });
+
+  assert.equal(hasActiveOutgoingSend(null, now), false);
+  assert.equal(hasActiveOutgoingSend(undefined, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("set_read", "in_progress", null)] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("set_read", "pending", null)] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "completed", null)] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "failed", null)] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "pending", now + 3600)] }, now), false);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "pending", null)] }, now), true);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "pending", now + 7)] }, now), true);
+  assert.equal(hasActiveOutgoingSend({ items: [item("send_email", "in_progress", now + 3600)] }, now), true);
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const updatesSrc = readFileSync(
+    path.resolve(testDir, "../../components/AppUpdates.tsx"),
+    "utf8",
+  );
+  const sidebarSrc = readFileSync(
+    path.resolve(testDir, "../../components/SidebarPane.tsx"),
+    "utf8",
+  );
+  assert.ok(updatesSrc.includes("pendingUndoSend"));
+  assert.ok(updatesSrc.includes("hasActiveOutgoingSend"));
+  assert.ok(sidebarSrc.includes("syncStatus.last_error"));
 });

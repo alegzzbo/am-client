@@ -14,7 +14,12 @@ pub const MAIN_TRAY_ID: &str = "main-tray";
 pub fn show_and_focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
-        let _ = window.unminimize();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        if app.state::<AppState>().window_state.take_pending_maximize() {
+            let _ = window.maximize();
+        }
         let _ = window.set_focus();
     }
 }
@@ -91,6 +96,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 });
             }
             "tray_quit" => {
+                crate::window_state::save_main_window_state(app);
                 let state = app.state::<AppState>();
                 state.request_quit();
                 app.exit(0);

@@ -279,3 +279,54 @@ pub fn supersede_pending_set_read(
     )?;
     Ok(deleted)
 }
+
+/// Summary of `in_progress` queue entries recovered during application startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterruptedQueueRecovery {
+    pub requeued_actions: usize,
+    pub failed_sends: usize,
+}
+
+/// Counts outgoing `send_email` items that are currently transmitting or due within `due_before_ts`.
+pub fn count_active_outgoing_emails(conn: &Connection, due_before_ts: i64) -> CoreResult<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sync_queue
+         WHERE action_type = 'send_email'
+           AND (
+             status = 'in_progress'
+             OR (status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?1))
+           )",
+        params![due_before_ts],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
+/// Recovers queue entries left in `in_progress` by an unexpected shutdown or restart.
+/// Interrupted `send_email` rows are marked `failed` (never auto-retried blindly to avoid duplicates),
+/// while idempotent actions are returned to `pending`.
+pub fn recover_interrupted_sync_items(conn: &Connection) -> CoreResult<InterruptedQueueRecovery> {
+    let failed_sends = conn.execute(
+        "UPDATE sync_queue
+         SET status = 'failed',
+             last_error = ?1,
+             next_retry_at = NULL
+         WHERE status = 'in_progress'
+           AND action_type = 'send_email'",
+        params![
+            "Отправка письма была прервана при перезапуске приложения. Проверьте папку «Отправленные» перед повторной отправкой."
+        ],
+    )?;
+    let requeued_actions = conn.execute(
+        "UPDATE sync_queue
+         SET status = 'pending',
+             next_retry_at = NULL
+         WHERE status = 'in_progress'
+           AND action_type <> 'send_email'",
+        [],
+    )?;
+    Ok(InterruptedQueueRecovery {
+        requeued_actions,
+        failed_sends,
+    })
+}

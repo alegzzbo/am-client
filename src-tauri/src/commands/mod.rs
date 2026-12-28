@@ -24,6 +24,7 @@ use crate::core::sync::background::BackgroundWorkerHandle;
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<MailService>,
+    pub window_state: Arc<crate::window_state::WindowStateStore>,
     #[cfg(windows)]
     open_documents: Arc<Mutex<Vec<tempfile::TempDir>>>,
     is_quitting: Arc<AtomicBool>,
@@ -31,9 +32,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(service: MailService) -> Self {
+    pub fn new(service: MailService, window_state_path: std::path::PathBuf) -> Self {
         Self {
             service: Arc::new(service),
+            window_state: Arc::new(crate::window_state::WindowStateStore::new(window_state_path)),
             #[cfg(windows)]
             open_documents: Arc::default(),
             is_quitting: Arc::new(AtomicBool::new(false)),

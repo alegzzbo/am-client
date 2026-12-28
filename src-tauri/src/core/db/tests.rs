@@ -18,8 +18,9 @@ use super::models::{
 };
 use super::search::{build_fts_match_expr, search_messages};
 use super::sync_queue::{
-    enqueue_sync_action, fetch_ready_sync_items, get_sync_item, mark_completed, mark_in_progress,
-    mark_retry_or_failed, purge_completed,
+    count_active_outgoing_emails, enqueue_sync_action, fetch_ready_sync_items, get_sync_item,
+    mark_completed, mark_in_progress, mark_retry_or_failed, purge_completed,
+    recover_interrupted_sync_items,
 };
 use super::Database;
 use crate::core::error::CoreError;
@@ -695,6 +696,71 @@ fn sync_queue_lifecycle_retries_and_purge() {
         Ok(())
     })
     .expect("sync queue test");
+}
+
+#[test]
+fn sync_queue_recovery_and_active_outgoing_send_count() {
+    let db = Database::open_in_memory().expect("in-memory db");
+
+    db.with_tx(|tx| {
+        let acc = create_account(tx, &sample_account("recover@example.com"))?;
+        let add = |id: &str, action_type: &str, next_retry_at: Option<i64>| {
+            enqueue_sync_action(
+                tx,
+                &NewSyncQueueItem {
+                    id: Some(id.to_owned()),
+                    account_id: acc.id.clone(),
+                    action_type: action_type.to_owned(),
+                    payload_json: "{}".to_owned(),
+                    next_retry_at,
+                    created_at: Some(100),
+                },
+            )
+        };
+
+        let send_in_prog = add("send-in-prog", "send_email", Some(5000))?;
+        mark_in_progress(tx, &send_in_prog.id)?;
+        let _send_immediate = add("send-now", "send_email", None)?;
+        let _send_undo = add("send-undo", "send_email", Some(1065))?;
+        let _send_future = add("send-future", "send_email", Some(5000))?;
+        let send_done = add("send-done", "send_email", None)?;
+        mark_completed(tx, &send_done.id)?;
+        let send_failed = add("send-failed", "send_email", None)?;
+        mark_retry_or_failed(tx, &send_failed.id, "smtp err", None, 1)?;
+
+        let read_in_prog = add("read-in-prog", "set_read", None)?;
+        mark_in_progress(tx, &read_in_prog.id)?;
+        let draft_in_prog = add("draft-in-prog", "sync_draft", None)?;
+        mark_in_progress(tx, &draft_in_prog.id)?;
+
+        // Counts in_progress send + immediate pending + undo window (<= 1065); ignores future, completed, failed, and non-send.
+        assert_eq!(count_active_outgoing_emails(tx, 1065)?, 3);
+
+        let recovered = recover_interrupted_sync_items(tx)?;
+        assert_eq!(recovered.failed_sends, 1);
+        assert_eq!(recovered.requeued_actions, 2);
+
+        let failed_item = get_sync_item(tx, &send_in_prog.id)?;
+        assert_eq!(failed_item.status, SyncStatus::Failed);
+        assert!(
+            failed_item
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Отправленные"))
+        );
+        assert_eq!(failed_item.next_retry_at, None);
+
+        assert_eq!(get_sync_item(tx, &read_in_prog.id)?.status, SyncStatus::Pending);
+        assert_eq!(get_sync_item(tx, &draft_in_prog.id)?.status, SyncStatus::Pending);
+        // Pending send_email items (immediate, undo, future) stay pending.
+        assert_eq!(get_sync_item(tx, "send-now")?.status, SyncStatus::Pending);
+        assert_eq!(get_sync_item(tx, "send-undo")?.status, SyncStatus::Pending);
+        assert_eq!(get_sync_item(tx, "send-future")?.status, SyncStatus::Pending);
+        // Active count drops to 2 (only immediate + undo remain active).
+        assert_eq!(count_active_outgoing_emails(tx, 1065)?, 2);
+        Ok(())
+    })
+    .expect("recovery and active send count test");
 }
 
 #[tokio::test]

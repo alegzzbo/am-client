@@ -50,6 +50,7 @@ interface SidebarPaneProps {
   syncProgress?: SyncProgressEvent;
   syncStatus?: SyncStatusSummary;
   isSyncing: boolean;
+  isSending?: boolean;
   onSelectAccount: (accountId: string) => void;
   onSelectFolder: (folderId: string) => void;
   onDropMessages: (raw: string, folderId: string) => void;
@@ -128,6 +129,7 @@ export function SidebarPane({
   syncProgress,
   syncStatus,
   isSyncing,
+  isSending = false,
   onSelectAccount,
   onSelectFolder,
   onDropMessages,
@@ -651,35 +653,48 @@ export function SidebarPane({
             {isSyncing ? formatSyncStage(syncProgress) : "Синхронизировать"}
           </span>
         </button>
-        <AppUpdates />
+        <AppUpdates syncStatus={syncStatus} isSending={isSending} />
 
         {!isSyncing && syncProgress?.stage === "downloading" && (
           <p role="status" className="mt-2 truncate text-center text-blue-300">{formatSyncStage(syncProgress)}</p>
         )}
         {syncStatus &&
-          (syncStatus.pending_count > 0 || syncStatus.failed_count > 0) && (
-            <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-slate-950/80 px-2 py-1.5 text-[11px]">
-              <div className="flex items-center gap-1.5 text-slate-300">
-                {syncStatus.failed_count > 0 && (
-                  <AlertCircle
-                    className="h-3.5 w-3.5 text-amber-400"
-                    aria-hidden="true"
-                  />
-                )}
-                <span>
-                  Очередь: {syncStatus.pending_count}
-                  {syncStatus.failed_count > 0
-                    ? ` · Ошибок: ${syncStatus.failed_count}`
-                    : ""}
-                </span>
+          (syncStatus.pending_count > 0 ||
+            syncStatus.in_progress_count > 0 ||
+            syncStatus.failed_count > 0) && (
+            <div className="mt-2 space-y-1 rounded-md bg-slate-950/80 px-2 py-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-slate-300">
+                  {syncStatus.failed_count > 0 && (
+                    <AlertCircle
+                      className="h-3.5 w-3.5 shrink-0 text-amber-400"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>
+                    Очередь: {syncStatus.pending_count + syncStatus.in_progress_count}
+                    {syncStatus.failed_count > 0
+                      ? ` · Ошибок: ${syncStatus.failed_count}`
+                      : ""}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onProcessQueue}
+                  className="font-medium text-blue-400 hover:text-blue-300"
+                >
+                  Отправить
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={onProcessQueue}
-                className="font-medium text-blue-400 hover:text-blue-300"
-              >
-                Отправить
-              </button>
+              {syncStatus.failed_count > 0 && syncStatus.last_error && (
+                <p
+                  role="alert"
+                  title={syncStatus.last_error}
+                  className="line-clamp-2 break-words text-[10px] leading-snug text-amber-300"
+                >
+                  {syncStatus.last_error}
+                </p>
+              )}
             </div>
           )}
       </div>
