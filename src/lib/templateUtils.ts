@@ -1,3 +1,5 @@
+import type { Node as PmNode } from "@tiptap/pm/model";
+import { Selection } from "@tiptap/pm/state";
 import type { ComposerMode, Signature } from "../types/mail";
 
 export interface TemplateContext {
@@ -109,4 +111,107 @@ export function applySignatureToDraftHtml(
     return `${beforeQuote || "<p></p>"}${block}${quotePart}`;
   }
   return `${stripped || "<p></p>"}${block}`;
+}
+
+export interface TemplateInsertTarget {
+  from: number;
+  to: number;
+  atBlockBoundary: boolean;
+}
+
+const BLOCK_HTML_START_RE =
+  /^\s*<(?:p|div|ul|ol|blockquote|pre|h[1-6]|hr|table)\b/i;
+
+function findSignatureBoundary(doc: PmNode): number | null {
+  let plainFallback: number | null = null;
+  for (let i = 0, offset = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    if (child.type.name === "mailSignature") {
+      return offset;
+    }
+    if (
+      plainFallback === null &&
+      child.type.name === "paragraph" &&
+      (child.textContent === "-- " || child.textContent === "--") &&
+      i + 1 < doc.childCount
+    ) {
+      plainFallback = offset;
+    }
+    offset += child.nodeSize;
+  }
+  return plainFallback;
+}
+
+/**
+ * Ensures template HTML starts with a block element when inserted at document root (depth 0).
+ */
+export function ensureBlockTemplateHtml(html: string): string {
+  const trimmed = html.trim();
+  if (!trimmed) return "<p></p>";
+  return BLOCK_HTML_START_RE.test(trimmed) ? trimmed : `<p>${trimmed}</p>`;
+}
+
+/**
+ * Resolves where a template should be inserted so it never lands inside or after the signature.
+ */
+export function resolveTemplateInsertTarget(
+  doc: PmNode,
+  selection: { from: number; to: number },
+): TemplateInsertTarget {
+  const sigBoundary = findSignatureBoundary(doc);
+  if (sigBoundary === null) {
+    return {
+      from: selection.from,
+      to: selection.to,
+      atBlockBoundary: doc.resolve(selection.from).depth === 0,
+    };
+  }
+
+  if (
+    selection.to < sigBoundary ||
+    (selection.from < sigBoundary && selection.to === sigBoundary)
+  ) {
+    return {
+      from: selection.from,
+      to: selection.to,
+      atBlockBoundary: doc.resolve(selection.from).depth === 0,
+    };
+  }
+
+  if (selection.from < sigBoundary && selection.to > sigBoundary) {
+    if (selection.from === 0) {
+      return { from: 0, to: sigBoundary, atBlockBoundary: true };
+    }
+    const nearBefore = Selection.near(doc.resolve(sigBoundary), -1);
+    const clampedTo = Math.max(
+      selection.from,
+      Math.min(nearBefore.from, sigBoundary),
+    );
+    return {
+      from: selection.from,
+      to: clampedTo,
+      atBlockBoundary: doc.resolve(selection.from).depth === 0,
+    };
+  }
+
+  let prevNode: PmNode | null = null;
+  let prevOffset = 0;
+  for (let i = 0, offset = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    if (offset + child.nodeSize === sigBoundary) {
+      prevNode = child;
+      prevOffset = offset;
+      break;
+    }
+    offset += child.nodeSize;
+  }
+  if (
+    prevNode &&
+    prevNode.isTextblock &&
+    !prevNode.type.spec.code &&
+    prevNode.childCount === 0
+  ) {
+    return { from: prevOffset + 1, to: prevOffset + 1, atBlockBoundary: false };
+  }
+  return { from: sigBoundary, to: sigBoundary, atBlockBoundary: true };
 }

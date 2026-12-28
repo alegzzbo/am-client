@@ -35,8 +35,10 @@ import {
 } from "../lib/searchUtils";
 import {
   applySignatureToDraftHtml,
+  ensureBlockTemplateHtml,
   renderTemplateHtml,
   renderTemplateText,
+  resolveTemplateInsertTarget,
 } from "../lib/templateUtils";
 import type {
   Account,
@@ -687,8 +689,22 @@ export function ComposerPane({
                           tpl.body_plain,
                           ctx,
                         );
-                        if (editor) {
-                          editor.chain().focus().insertContent(renderedHtml).run();
+                        if (editor && !editor.isDestroyed) {
+                          const target = resolveTemplateInsertTarget(
+                            editor.state.doc,
+                            editor.state.selection,
+                          );
+                          const content = target.atBlockBoundary
+                            ? ensureBlockTemplateHtml(renderedHtml)
+                            : renderedHtml;
+                          editor
+                            .chain()
+                            .focus()
+                            .insertContentAt(
+                              { from: target.from, to: target.to },
+                              content,
+                            )
+                            .run();
                           onUpdateDraft({ html: editor.getHTML() });
                         } else {
                           onUpdateDraft({ html: `${renderedHtml}${draft.html}` });

@@ -244,9 +244,11 @@ test("template recipients keep existing addresses and avoid duplicate delivery",
 });
 import {
   applySignatureToDraftHtml,
+  ensureBlockTemplateHtml,
   renderTemplateHtml,
   renderTemplateText,
   resolveDefaultSignature,
+  resolveTemplateInsertTarget,
 } from "../templateUtils.ts";
 import {
   filterTasksByTab,
@@ -844,7 +846,7 @@ test("React components call all hooks unconditionally before any early return", 
 });
 
 import { Schema } from "@tiptap/pm/model";
-import { EditorState } from "@tiptap/pm/state";
+import { AllSelection, EditorState, TextSelection } from "@tiptap/pm/state";
 import { plainTextToSlice } from "../pastePlainText.ts";
 
 test("plainTextToSlice normalizes line breaks, escapes HTML, and inserts once without splitting single-line text", () => {
@@ -1301,4 +1303,137 @@ test("buildReplyRecipients preserves all recipients and CC addresses without dup
     cc: ["carol@corp.ru", "dave@corp.ru"],
     bcc: [],
   });
+});
+
+test("resolveTemplateInsertTarget keeps templates before signature regardless of cursor position", () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "block+" },
+      paragraph: { content: "inline*", group: "block", toDOM: () => ["p", 0] },
+      blockquote: { content: "block+", group: "block", toDOM: () => ["blockquote", 0] },
+      mailSignature: {
+        content: "block+",
+        group: "block",
+        isolating: true,
+        parseDOM: [{ tag: 'div[data-am-signature="true"]' }],
+        toDOM: () => ["div", { "data-am-signature": "true" }, 0],
+      },
+      hardBreak: { inline: true, group: "inline", selectable: false, toDOM: () => ["br"] },
+      text: { group: "inline" },
+    },
+  });
+
+  const p = (...text: string[]) =>
+    schema.node("paragraph", null, text.map((t) => schema.text(t)));
+  const sig = (text: string) =>
+    schema.node("mailSignature", null, [p("-- "), p(text)]);
+  const quote = (text: string) => schema.node("blockquote", null, [p(text)]);
+
+  // 1. Empty paragraph before mailSignature: cursor before sig stays inline at pos 1.
+  const emptyBeforeSig = schema.node("doc", null, [p(), sig("Иван")]);
+  const sigOffsetEmpty = emptyBeforeSig.child(0).nodeSize;
+  assert.deepEqual(
+    resolveTemplateInsertTarget(emptyBeforeSig, { from: 1, to: 1 }),
+    { from: 1, to: 1, atBlockBoundary: false },
+  );
+
+  // 2. Cursor moved down inside mailSignature when empty <p></p> precedes it.
+  const insideSigPos = sigOffsetEmpty + 2;
+  assert.deepEqual(
+    resolveTemplateInsertTarget(emptyBeforeSig, { from: insideSigPos, to: insideSigPos }),
+    { from: 1, to: 1, atBlockBoundary: false },
+  );
+
+  // 3. Cursor moved down after mailSignature (into trailing paragraph or quote) with non-empty body.
+  const fullDoc = schema.node("doc", null, [
+    p("Привет"),
+    sig("Иван"),
+    quote("Цитата"),
+    p("Хвост"),
+  ]);
+  const sigStart = fullDoc.child(0).nodeSize;
+  const quoteTextPos = sigStart + fullDoc.child(1).nodeSize + 2;
+  const tailTextPos =
+    sigStart + fullDoc.child(1).nodeSize + fullDoc.child(2).nodeSize + 1;
+
+  for (const pos of [quoteTextPos, tailTextPos]) {
+    const target = resolveTemplateInsertTarget(fullDoc, { from: pos, to: pos });
+    assert.deepEqual(target, { from: sigStart, to: sigStart, atBlockBoundary: true });
+
+    const state = EditorState.create({
+      schema,
+      doc: fullDoc,
+      selection: TextSelection.create(fullDoc, pos),
+    });
+    const inserted = state.apply(
+      state.tr.replaceWith(target.from, target.to, p("Шаблон")),
+    );
+    assert.equal(inserted.doc.child(0).textContent, "Привет");
+    assert.equal(inserted.doc.child(1).textContent, "Шаблон");
+    assert.equal(inserted.doc.child(2).type.name, "mailSignature");
+    assert.equal(inserted.doc.child(3).type.name, "blockquote");
+    assert.equal(inserted.doc.child(4).textContent, "Хвост");
+  }
+
+  // 4. mailSignature at offset 0 (nothing above it).
+  const sigOnlyDoc = schema.node("doc", null, [sig("Иван")]);
+  assert.deepEqual(
+    resolveTemplateInsertTarget(sigOnlyDoc, { from: 2, to: 2 }),
+    { from: 0, to: 0, atBlockBoundary: true },
+  );
+
+  // 5. Selection crossing into mailSignature: AllSelection and partial drag preserve signature.
+  const allSel = new AllSelection(fullDoc);
+  assert.deepEqual(resolveTemplateInsertTarget(fullDoc, allSel), {
+    from: 0,
+    to: sigStart,
+    atBlockBoundary: true,
+  });
+  const partialTarget = resolveTemplateInsertTarget(fullDoc, {
+    from: 3,
+    to: sigStart + 3,
+  });
+  assert.deepEqual(partialTarget, {
+    from: 3,
+    to: sigStart - 1,
+    atBlockBoundary: false,
+  });
+
+  // 6. Plain-text signature fallback ("-- " paragraph followed by name, no mailSignature node).
+  const plainSigDoc = schema.node("doc", null, [p("Текст"), p("-- "), p("Иван")]);
+  const plainSigStart = plainSigDoc.child(0).nodeSize;
+  const afterPlainSigPos =
+    plainSigStart + plainSigDoc.child(1).nodeSize + 1;
+  assert.deepEqual(
+    resolveTemplateInsertTarget(plainSigDoc, {
+      from: afterPlainSigPos,
+      to: afterPlainSigPos,
+    }),
+    { from: plainSigStart, to: plainSigStart, atBlockBoundary: true },
+  );
+
+  // 7. Document without signature keeps current selection unchanged.
+  const noSigDoc = schema.node("doc", null, [p("Строка 1"), p("Строка 2")]);
+  assert.deepEqual(
+    resolveTemplateInsertTarget(noSigDoc, { from: 12, to: 14 }),
+    { from: 12, to: 14, atBlockBoundary: false },
+  );
+
+  // 8. ensureBlockTemplateHtml wraps bare/inline HTML and leaves block HTML intact.
+  assert.equal(ensureBlockTemplateHtml(""), "<p></p>");
+  assert.equal(ensureBlockTemplateHtml("  Привет  "), "<p>Привет</p>");
+  assert.equal(ensureBlockTemplateHtml("<b>Привет</b>"), "<p><b>Привет</b></p>");
+  assert.equal(ensureBlockTemplateHtml("<p>Привет</p>"), "<p>Привет</p>");
+  assert.equal(ensureBlockTemplateHtml("<ul><li>Пункт</li></ul>"), "<ul><li>Пункт</li></ul>");
+
+  // 9. ComposerPane inserts templates via resolveTemplateInsertTarget + insertContentAt.
+  const composerPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../components/ComposerPane.tsx",
+  );
+  const composerSrc = readFileSync(composerPath, "utf8");
+  assert.ok(composerSrc.includes("resolveTemplateInsertTarget"));
+  assert.ok(composerSrc.includes("ensureBlockTemplateHtml"));
+  assert.ok(composerSrc.includes(".insertContentAt("));
+  assert.ok(!composerSrc.includes(".insertContent(renderedHtml)"));
 });
