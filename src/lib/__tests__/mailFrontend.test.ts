@@ -44,7 +44,7 @@ test("settings import validates file type, profile ports and required sections",
 });
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
-import { finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { buildReplyRecipients, finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
 import { useMailStore } from "../../store/useMailStore.ts";
 
 test("cancel waits for the first autosave and discards its draft without another save", async () => {
@@ -1123,4 +1123,182 @@ test("Escape handling covers iframe readers, tag menu, and recipient autocomplet
   const acBlock = composerSrc.slice(acIdx, acIdx + 160);
   assert.ok(acBlock.includes("e.preventDefault()"));
   assert.ok(acBlock.includes("e.stopPropagation()"));
+});
+
+test("buildReplyRecipients preserves all recipients and CC addresses without duplicates or self", () => {
+  const myEmail = "Me@Corp.RU";
+
+  // 1. 1-on-1 received email
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "Alice <alice@corp.ru>",
+        to_addrs_json: JSON.stringify([{ email: "me@corp.ru" }]),
+        cc_addrs_json: "[]",
+      },
+      myEmail,
+    ),
+    { to: ["alice@corp.ru"], cc: [], isFromSelf: false, canReplySenderOnly: false },
+  );
+
+  // 2. Received email with CC
+  const withCc = {
+    from_addr: "Alice <alice@corp.ru>",
+    to_addrs_json: JSON.stringify([{ email: "me@corp.ru" }]),
+    cc_addrs_json: JSON.stringify([{ name: "Office", email: "office@corp.ru" }]),
+  };
+  assert.deepEqual(buildReplyRecipients(withCc, myEmail), {
+    to: ["alice@corp.ru"],
+    cc: ["office@corp.ru"],
+    isFromSelf: false,
+    canReplySenderOnly: true,
+  });
+  assert.deepEqual(buildReplyRecipients(withCc, myEmail, "sender"), {
+    to: ["alice@corp.ru"],
+    cc: [],
+    isFromSelf: false,
+    canReplySenderOnly: true,
+  });
+
+  // 3. Group received email with multiple To and Cc recipients
+  const groupMsg = {
+    from_addr: "alice@corp.ru",
+    to_addrs_json: JSON.stringify([{ email: "me@corp.ru" }, { email: "bob@corp.ru" }]),
+    cc_addrs_json: JSON.stringify([{ email: "carol@corp.ru" }, { email: "dave@corp.ru" }]),
+  };
+  const groupAll = buildReplyRecipients(groupMsg, myEmail, "all");
+  assert.deepEqual(groupAll, {
+    to: ["alice@corp.ru", "bob@corp.ru"],
+    cc: ["carol@corp.ru", "dave@corp.ru"],
+    isFromSelf: false,
+    canReplySenderOnly: true,
+  });
+  assert.deepEqual(buildReplyRecipients(groupMsg, myEmail, "sender"), {
+    to: ["alice@corp.ru"],
+    cc: [],
+    isFromSelf: false,
+    canReplySenderOnly: true,
+  });
+
+  // 4. Received email where own address is in Cc
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "alice@corp.ru",
+        to_addrs_json: JSON.stringify([{ email: "bob@corp.ru" }]),
+        cc_addrs_json: JSON.stringify([{ email: "me@corp.ru" }, { email: "carol@corp.ru" }]),
+      },
+      myEmail,
+    ),
+    {
+      to: ["alice@corp.ru", "bob@corp.ru"],
+      cc: ["carol@corp.ru"],
+      isFromSelf: false,
+      canReplySenderOnly: true,
+    },
+  );
+
+  // 5. Case-insensitive deduplication across From, To, Cc, and own email
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "Alice <ALICE@corp.ru>",
+        to_addrs_json: JSON.stringify([
+          { email: "ME@corp.ru" },
+          { email: "Bob@Corp.ru" },
+          { email: "alice@corp.ru" },
+        ]),
+        cc_addrs_json: JSON.stringify([
+          { email: "bob@corp.ru" },
+          { email: "CAROL@corp.ru" },
+          { email: "carol@corp.ru" },
+          { email: "me@corp.ru" },
+        ]),
+      },
+      myEmail,
+    ),
+    {
+      to: ["alice@corp.ru", "bob@corp.ru"],
+      cc: ["carol@corp.ru"],
+      isFromSelf: false,
+      canReplySenderOnly: true,
+    },
+  );
+
+  // 6. Replying to own Sent email preserves all To and Cc recipients
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "Me <me@corp.ru>",
+        to_addrs_json: JSON.stringify([{ email: "alice@corp.ru" }, { email: "bob@corp.ru" }]),
+        cc_addrs_json: JSON.stringify([{ email: "carol@corp.ru" }, { email: "dave@corp.ru" }]),
+      },
+      myEmail,
+    ),
+    {
+      to: ["alice@corp.ru", "bob@corp.ru"],
+      cc: ["carol@corp.ru", "dave@corp.ru"],
+      isFromSelf: true,
+      canReplySenderOnly: false,
+    },
+  );
+
+  // 7. Note-to-self fallback
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "me@corp.ru",
+        to_addrs_json: JSON.stringify([{ email: "me@corp.ru" }]),
+        cc_addrs_json: "[]",
+      },
+      myEmail,
+    ),
+    { to: ["me@corp.ru"], cc: [], isFromSelf: true, canReplySenderOnly: false },
+  );
+
+  // 8. Sent to self with Cc
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "me@corp.ru",
+        to_addrs_json: JSON.stringify([{ email: "me@corp.ru" }]),
+        cc_addrs_json: JSON.stringify([{ email: "carol@corp.ru" }]),
+      },
+      myEmail,
+    ),
+    { to: [], cc: ["carol@corp.ru"], isFromSelf: true, canReplySenderOnly: false },
+  );
+
+  // 9. Draft string arrays, quoted addresses, comma display names, empty/group labels
+  assert.deepEqual(
+    buildReplyRecipients(
+      {
+        from_addr: "'ivan@corp.ru'",
+        to_addrs_json: JSON.stringify([
+          "me@corp.ru",
+          '"Петров, Пётр" <petr@corp.ru>',
+          { name: "Undisclosed recipients", email: "" },
+          "undisclosed-recipients:;",
+        ]),
+        cc_addrs_json: JSON.stringify([
+          '"Иванов, Иван" <copy@corp.ru>',
+          "'office@corp.ru'",
+        ]),
+      },
+      myEmail,
+    ),
+    {
+      to: ["ivan@corp.ru", "petr@corp.ru"],
+      cc: ["copy@corp.ru", "office@corp.ru"],
+      isFromSelf: false,
+      canReplySenderOnly: true,
+    },
+  );
+
+  // 10. Roundtrip through ComposerPane's uniqueRecipients preserves all to and cc recipients
+  assert.deepEqual(uniqueRecipients(groupAll.to.join(", "), groupAll.cc.join(", ")), {
+    to: ["alice@corp.ru", "bob@corp.ru"],
+    cc: ["carol@corp.ru", "dave@corp.ru"],
+    bcc: [],
+  });
 });

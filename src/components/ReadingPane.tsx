@@ -7,6 +7,7 @@ import {
   Unlock,
 } from "lucide-react";
 import { formatCommandError, mailApi } from "../lib/tauriApi";
+import type { ReplyScope } from "../lib/reader";
 
 import { formatEventDateTimeRange } from "../lib/calendarUtils";
 
@@ -76,7 +77,7 @@ export interface ReadingPaneProps {
   isDraftMessage?: boolean;
   onEditDraft?: (detail: MessageDetail) => void;
   onMailto: (href: string, accountId: string) => void;
-  onReply: (detail: MessageDetail) => void;
+  onReply: (detail: MessageDetail, scope?: ReplyScope) => void;
   onForward: (detail: MessageDetail, asAttachment?: boolean) => void;
   onToggleRead: (messageId: string, nextRead: boolean) => void;
   onToggleFlag: (messageId: string, nextFlagged: boolean) => void;

@@ -2,8 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { hasCalendarData, readDelay, resolveEscapeAction, undoDraft } from "./lib/reader";
-import { mailboxViews } from "./lib/mailboxView";
+import { buildReplyRecipients, hasCalendarData, readDelay, resolveEscapeAction, undoDraft, type ReplyScope } from "./lib/reader";
+import { mailboxViews, senderAddress } from "./lib/mailboxView";
 import { mailApi } from "./lib/tauriApi";
 
 import type { ExecutablePaletteItem } from "./components/CommandPaletteModal";
@@ -1378,26 +1378,11 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   };
 
   const handleReply = useCallback(
-    (detail: MessageDetail) => {
-      if (!activeAccount) return;
+    (detail: MessageDetail, scope: ReplyScope = "all") => {
+      const replyAccount = accounts.find((a) => a.id === detail.header.account_id) ?? activeAccount;
+      if (!replyAccount) return;
       const orig = detail.header;
-
-      // Determine reply recipient: for received emails, reply to the sender.
-      // For sent emails (we are the sender), reply to the original recipient instead.
-      let replyTo = extractEmailAddress(orig.from_addr) || orig.from_addr;
-      const myEmail = activeAccount.email.toLowerCase();
-      const senderEmail = replyTo.toLowerCase();
-      if (senderEmail === myEmail && orig.to_addrs_json) {
-        try {
-          const toList = JSON.parse(orig.to_addrs_json) as Array<{ email?: string }>;
-          const firstRecipient = toList.find((a) => a.email);
-          if (firstRecipient?.email) {
-            replyTo = firstRecipient.email;
-          }
-        } catch {
-          // ignore parse errors, fall back to sender
-        }
-      }
+      const { to, cc } = buildReplyRecipients(orig, replyAccount.email, scope);
 
       const subj = orig.subject.toLowerCase().startsWith("re:")
         ? orig.subject
@@ -1405,17 +1390,20 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       const quoted = detail.body?.text_plain
         ? `<p></p><blockquote><p>${escapeHtml(detail.body.text_plain).replace(/\n/g, "<br/>")}</p></blockquote>`
         : "<p></p>";
-      const defaultSig = resolveDefaultSignature(activeSignatures, "reply");
+      const defaultSig = resolveDefaultSignature(
+        (signaturesQuery.data ?? []).filter((s) => s.account_id === replyAccount.id),
+        "reply",
+      );
       const refs = [orig.references_header, orig.message_id_header]
         .filter(Boolean)
         .join(" ");
 
       openComposer({
         mode: "reply",
-        accountId: activeAccount.id,
+        accountId: replyAccount.id,
         draftId: null,
-        to: replyTo,
-        cc: "",
+        to: to.join(", "),
+        cc: cc.join(", "),
         bcc: "",
         subject: subj,
         html: applySignatureToDraftHtml(quoted, defaultSig),
@@ -1423,7 +1411,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
         references: refs || null,
       });
     },
-    [activeAccount, activeSignatures, openComposer],
+    [accounts, activeAccount, signaturesQuery.data, openComposer],
   );
 
   const handleForward = useCallback(
@@ -1499,10 +1487,12 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     (detail: MessageDetail) => {
       const h = detail.header;
       const toStr = parseAddressJson(h.to_addrs_json)
-        .map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+        .map((a) => (a.email ? senderAddress(a.email, a.name ?? "") : (a.name ?? "")))
+        .filter(Boolean)
         .join(", ");
       const ccStr = parseAddressJson(h.cc_addrs_json)
-        .map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+        .map((a) => (a.email ? senderAddress(a.email, a.name ?? "") : (a.name ?? "")))
+        .filter(Boolean)
         .join(", ");
       const rawHtml = detail.body?.text_html_sanitized?.trim();
       const rawPlain = detail.body?.text_plain ?? "";

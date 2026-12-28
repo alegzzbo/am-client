@@ -1,4 +1,81 @@
-import type { ComposerDraft, MessageDetail, SendEmailRequest } from "../types/mail";
+import { extractEmailAddress, parseAddressJson } from "./searchUtils.ts";
+import type { ComposerDraft, MessageDetail, MessageHeader, SendEmailRequest } from "../types/mail";
+
+export type ReplyScope = "all" | "sender";
+
+export interface ReplyRecipients {
+  to: string[];
+  cc: string[];
+  isFromSelf: boolean;
+  canReplySenderOnly: boolean;
+}
+
+function normalizeReplyAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return extractEmailAddress(trimmed)
+    .replace(/^['"‘’“”]+|['"‘’“”]+$/g, "")
+    .trim();
+}
+
+export function buildReplyRecipients(
+  header: Pick<MessageHeader, "from_addr" | "to_addrs_json" | "cc_addrs_json">,
+  accountEmail: string,
+  scope: ReplyScope = "all",
+): ReplyRecipients {
+  const myEmail = normalizeReplyAddress(accountEmail);
+  const sender = normalizeReplyAddress(header.from_addr);
+  const isFromSelf = Boolean(myEmail && sender === myEmail);
+
+  const origTo = parseAddressJson(header.to_addrs_json)
+    .map((entry) => normalizeReplyAddress(entry.email))
+    .filter((addr) => addr.includes("@"));
+  const origCc = parseAddressJson(header.cc_addrs_json)
+    .map((entry) => normalizeReplyAddress(entry.email))
+    .filter((addr) => addr.includes("@"));
+
+  const buildList = (mode: ReplyScope) => {
+    const seen = new Set<string>();
+    const addUnique = (target: string[], addr: string) => {
+      if (!addr || (myEmail && addr === myEmail) || seen.has(addr)) return;
+      seen.add(addr);
+      target.push(addr);
+    };
+
+    const to: string[] = [];
+    const cc: string[] = [];
+
+    if (mode === "sender" && !isFromSelf) {
+      const primary = sender || header.from_addr.trim();
+      if (primary) to.push(primary);
+      return { to, cc };
+    }
+
+    if (!isFromSelf && sender) {
+      addUnique(to, sender);
+    }
+    for (const addr of origTo) {
+      addUnique(to, addr);
+    }
+    if (mode === "all") {
+      for (const addr of origCc) {
+        addUnique(cc, addr);
+      }
+    }
+    if (to.length === 0 && cc.length === 0) {
+      const fallback = sender || origTo[0] || header.from_addr.trim();
+      if (fallback) to.push(fallback);
+    }
+    return { to, cc };
+  };
+
+  const all = buildList("all");
+  const chosen = scope === "all" ? all : buildList("sender");
+  const canReplySenderOnly =
+    !isFromSelf && Boolean(sender) && (all.cc.length > 0 || all.to.length > 1);
+
+  return { to: chosen.to, cc: chosen.cc, isFromSelf, canReplySenderOnly };
+}
 
 export function messageFromWindow(label: string): string | null {
   return /^message-([A-Za-z0-9_-]{1,128})$/.exec(label)?.[1] ?? null;

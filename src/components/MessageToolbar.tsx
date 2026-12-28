@@ -1,9 +1,10 @@
 import { useId, useRef, type ReactNode } from "react";
 import {
   CheckSquare, Clock, Download, Ellipsis, Eye, FileEdit, Filter, FolderInput, Forward,
-  History, Mail, MailOpen, Maximize2, Paperclip, Pin, Reply, ShieldAlert,
+  History, Mail, MailOpen, Maximize2, Paperclip, Pin, Reply, ReplyAll, ShieldAlert,
   Star, Trash2, Unlock, Zap, type LucideIcon,
 } from "lucide-react";
+import { buildReplyRecipients } from "../lib/reader";
 import type { ReadingPaneProps } from "./ReadingPane";
 import type { MessageDetail } from "../types/mail";
 
@@ -52,7 +53,7 @@ type Props = ReadingPaneProps & {
 };
 
 export function MessageToolbar({
-  detail, folders, quickActions, isDraftMessage, onEditDraft, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
+  detail, account, folders, quickActions, isDraftMessage, onEditDraft, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
   onSnooze, onMoveMessage, onRunQuickAction, onOpenQuickActionsManager, onPopOut,
   onDeleteMessage, onCreateFilter, onCreateTaskFromEmail, onToggleWatchThread, isThreadWatched,
   onToggleSenderHistory, showSenderHistory, onExportEml, decoding, onDecode, onDecrypt,
@@ -62,6 +63,8 @@ export function MessageToolbar({
   const readLabel = h.is_read ? "Отметить непрочитанным" : "Отметить прочитанным";
   const pinLabel = h.is_pinned ? "Открепить" : "Закрепить";
   const thread = h.thread_id;
+  const replyInfo = buildReplyRecipients(h, account?.email ?? "", "all");
+  const repliesToMany = replyInfo.to.length + replyInfo.cc.length > 1 || replyInfo.cc.length > 0;
   return <header aria-label="Действия с письмом" className="message-toolbar flex shrink-0 items-center border-b border-slate-800 bg-slate-900/80 text-xs text-slate-300">
     {isDraftMessage && onEditDraft && (
       <button type="button" title="Продолжить редактирование черновика" aria-label="Изменить черновик" onClick={() => onEditDraft(detail)}
@@ -69,9 +72,9 @@ export function MessageToolbar({
         <FileEdit size={16}/><span>Изменить</span>
       </button>
     )}
-    <button type="button" title="Ответить (R)" aria-label="Ответить" onClick={() => onReply(detail)}
+    <button type="button" title={repliesToMany ? "Ответить всем (R)" : "Ответить (R)"} aria-label={repliesToMany ? "Ответить всем" : "Ответить"} onClick={() => onReply(detail, "all")}
       className={isDraftMessage && onEditDraft ? "forward-action bg-slate-800 text-slate-100" : "reply-action bg-blue-600 font-medium text-white"}>
-      <Reply size={16}/><span>Ответить</span>
+      {repliesToMany ? <ReplyAll size={16}/> : <Reply size={16}/>}<span>Ответить</span>
     </button>
     <button type="button" title="Переслать (F)" aria-label="Переслать" onClick={() => onForward(detail)}
       className="forward-action bg-slate-800 text-slate-100">
@@ -126,6 +129,11 @@ export function MessageToolbar({
       <Trash2 size={16}/><span className="wide-label">Удалить</span>
     </button>
     <ActionMenu title="Ещё" icon={Ellipsis} label="Ещё" active={showSenderHistory || isThreadWatched}>
+      {replyInfo.canReplySenderOnly && (
+        <button type="button" onClick={() => onReply(detail, "sender")}>
+          <Reply/>Ответить только отправителю
+        </button>
+      )}
       <button type="button" onClick={() => onCreateFilter(false)}><Filter/>Создать фильтр…</button>
       <button type="button" onClick={() => onCreateFilter(true)}><ShieldAlert className="text-amber-300"/>Правило для спама…</button>
       <button type="button" onClick={() => onCreateTaskFromEmail(detail)}><CheckSquare/>Создать задачу</button>
