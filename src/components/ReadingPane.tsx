@@ -51,6 +51,7 @@ export interface ReadingPaneProps {
   highlightTerms: string[];
   threadMessages: MessageHeader[];
   threadMode: boolean;
+  scopedFolderIds?: string[];
   threadExpanded: boolean;
   onToggleThreadExpanded: () => void;
   icsInvites: ParsedIcsEvent[];
@@ -79,7 +80,7 @@ export interface ReadingPaneProps {
   onMailto: (href: string, accountId: string) => void;
   onReply: (detail: MessageDetail, scope?: ReplyScope) => void;
   onForward: (detail: MessageDetail, asAttachment?: boolean) => void;
-  onToggleRead: (messageId: string, nextRead: boolean) => void;
+  onToggleRead: (messageIds: string | string[], nextRead: boolean) => void;
   onToggleFlag: (messageId: string, nextFlagged: boolean) => void;
   onTogglePin: (messageId: string, nextPinned: boolean) => void;
   onSnooze: (messageId: string, snoozedUntilTs: number | null) => void;
@@ -255,11 +256,21 @@ export function ReadingPane(props: ReadingPaneProps) {
                       className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                         isCurrent
                           ? "bg-blue-600/20 font-medium text-blue-200"
-                          : "text-slate-300 hover:bg-slate-800/80"
+                          : !tm.is_read
+                            ? "font-semibold text-blue-100 hover:bg-slate-800/80"
+                            : "text-slate-300 hover:bg-slate-800/80"
                       }`}
                     >
-                      <span className="truncate">
-                        {extractSenderDisplay(tm.from_addr)} — {tm.snippet || tm.subject}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            tm.is_read ? "bg-transparent" : "bg-blue-400"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          {extractSenderDisplay(tm.from_addr)} — {tm.snippet || tm.subject}
+                        </span>
                       </span>
                       <time className="shrink-0 text-[11px] text-slate-400">
                         {formatMessageDate(tm.date_ts)}

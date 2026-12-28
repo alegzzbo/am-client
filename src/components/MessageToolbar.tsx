@@ -4,7 +4,7 @@ import {
   History, Mail, MailOpen, Maximize2, Paperclip, Pin, Reply, ReplyAll, ShieldAlert,
   Star, Trash2, Unlock, Zap, type LucideIcon,
 } from "lucide-react";
-import { buildReplyRecipients } from "../lib/reader";
+import { buildReplyRecipients, resolveToolbarReadToggle } from "../lib/reader";
 import type { ReadingPaneProps } from "./ReadingPane";
 import type { MessageDetail } from "../types/mail";
 
@@ -53,14 +53,14 @@ type Props = ReadingPaneProps & {
 };
 
 export function MessageToolbar({
-  detail, account, folders, quickActions, isDraftMessage, onEditDraft, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
+  detail, account, folders, quickActions, threadMessages, threadMode, scopedFolderIds, isDraftMessage, onEditDraft, onReply, onForward, onToggleRead, onTogglePin, onToggleFlag,
   onSnooze, onMoveMessage, onRunQuickAction, onOpenQuickActionsManager, onPopOut,
   onDeleteMessage, onCreateFilter, onCreateTaskFromEmail, onToggleWatchThread, isThreadWatched,
   onToggleSenderHistory, showSenderHistory, onExportEml, decoding, onDecode, onDecrypt,
   showHtml, originalColors, toggleColors, toggleFormat,
 }: Props) {
   const { header: h, body } = detail;
-  const readLabel = h.is_read ? "Отметить непрочитанным" : "Отметить прочитанным";
+  const readToggle = resolveToolbarReadToggle(h, threadMessages, threadMode, scopedFolderIds);
   const pinLabel = h.is_pinned ? "Открепить" : "Закрепить";
   const thread = h.thread_id;
   const replyInfo = buildReplyRecipients(h, account?.email ?? "", "all");
@@ -89,9 +89,9 @@ export function MessageToolbar({
       </button>
     )}
     <i aria-hidden="true"/>
-    <button type="button" title={readLabel} aria-label={readLabel} onClick={() => onToggleRead(h.id,!h.is_read)}>
-      {h.is_read ? <Mail size={16}/> : <MailOpen size={16}/>}
-      <span className="wide-label">{h.is_read ? "Непрочитано" : "Прочитано"}</span>
+    <button type="button" title={readToggle.title} aria-label={readToggle.title} onClick={() => onToggleRead(readToggle.targetIds, readToggle.nextRead)}>
+      {readToggle.nextRead ? <MailOpen size={16}/> : <Mail size={16}/>}
+      <span className="wide-label">{readToggle.shortLabel}</span>
     </button>
     <button type="button" title="Флаг" aria-label="Флаг" aria-pressed={h.is_flagged} onClick={() => onToggleFlag(h.id,!h.is_flagged)}>
       <Star size={16} className={h.is_flagged ? "fill-amber-400 text-amber-400" : ""}/>

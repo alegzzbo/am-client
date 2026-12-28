@@ -691,19 +691,24 @@ pub fn unsnooze_due_messages(conn: &Connection, now_ts: i64) -> CoreResult<Vec<M
 }
 
 /// Bind the new server UID to the optimistic local row. Drafts never participate.
-pub(crate) fn reconcile_move(conn: &Connection, message: &UpsertMessage) -> CoreResult<bool> {
-    let Some(uid) = message.remote_uid else { return Ok(false) };
-    let changed = conn.execute(
-        "UPDATE messages SET remote_uid = ?1, awaiting_move = 0
-         WHERE id = (SELECT id FROM messages WHERE folder_id = ?2 AND awaiting_move = 1
-                     AND remote_uid IS NULL AND message_id_header IS ?3 AND from_addr = ?4
-                     AND subject = ?5 AND raw_size = ?6 AND (?3 IS NOT NULL OR snippet = ?7)
-                     ORDER BY rowid LIMIT 1)
-           AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?2 AND remote_uid = ?1)",
-        params![uid, message.folder_id, message.message_id_header, message.from_addr,
-                message.subject, message.raw_size, message.snippet],
-    )?;
-    Ok(changed != 0)
+/// Returns the local `is_read` state when a row was reconciled.
+pub(crate) fn reconcile_move(conn: &Connection, message: &UpsertMessage) -> CoreResult<Option<bool>> {
+    let Some(uid) = message.remote_uid else { return Ok(None) };
+    let local_is_read: Option<i64> = conn
+        .query_row(
+            "UPDATE messages SET remote_uid = ?1, awaiting_move = 0
+             WHERE id = (SELECT id FROM messages WHERE folder_id = ?2 AND awaiting_move = 1
+                         AND remote_uid IS NULL AND message_id_header IS ?3 AND from_addr = ?4
+                         AND subject = ?5 AND raw_size = ?6 AND (?3 IS NOT NULL OR snippet = ?7)
+                         ORDER BY rowid LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?2 AND remote_uid = ?1)
+             RETURNING is_read",
+            params![uid, message.folder_id, message.message_id_header, message.from_addr,
+                    message.subject, message.raw_size, message.snippet],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(local_is_read.map(|v| v != 0))
 }
 
 /// Binds the newly APPENDed server UID (and target folder_id) onto a locally saved draft row

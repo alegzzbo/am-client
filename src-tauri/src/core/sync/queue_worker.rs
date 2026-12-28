@@ -437,6 +437,13 @@ where
             Ok(())
         }
         SyncAction::SetRead(payload) => {
+            debug!(
+                account_id = %account_id,
+                folder = %payload.folder_remote,
+                remote_uid = payload.remote_uid,
+                is_read = payload.is_read,
+                "syncing IMAP Seen flag"
+            );
             imap.set_flags(
                 &payload.folder_remote,
                 payload.remote_uid,

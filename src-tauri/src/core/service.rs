@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::core::calendar::{
@@ -61,7 +61,7 @@ use crate::core::db::messages::{
 };
 use crate::core::db::models::{
     Account, Attachment, AuthType, Folder, FolderType, MessageDetail, MessageHeader,
-    MessageListFilter, NewAccount, NewFolder, SearchHit, SyncQueueItem, SyncStatus, UpsertMessage,
+    MessageListFilter, NewAccount, NewFolder, NewSyncQueueItem, SearchHit, SyncQueueItem, SyncStatus, UpsertMessage,
 };
 use crate::core::db::now_unix_secs;
 use crate::core::db::quick_actions::{
@@ -72,8 +72,10 @@ use crate::core::db::quick_actions::{
 use crate::core::db::search::{parse_search_query, search_messages as db_search_messages};
 use crate::core::db::sync_queue::{
     cancel_pending_sync_item as db_cancel_pending_sync_item,
+    enqueue_sync_action as db_enqueue_sync_action,
     get_sync_item as db_get_sync_item, list_sync_items as db_list_sync_items,
     supersede_pending_draft_syncs as db_supersede_pending_draft_syncs,
+    supersede_pending_set_read as db_supersede_pending_set_read,
 };
 use crate::core::db::tags::{
     NewSavedSearch, SavedSearch, TagSummary, create_saved_search as db_create_saved_search,
@@ -1580,22 +1582,53 @@ impl MailService {
         sink: &dyn SyncEventSink,
     ) -> CoreResult<MessageHeader> {
         let msg_id = message_id.to_owned();
-        let (header, folder_remote) = self
+        let (header, folder_remote, queued_uid, superseded) = self
             .db
             .with_tx_async(move |tx| {
                 let updated = db_set_message_read(tx, &msg_id, is_read)?;
                 let folder = db_get_folder(tx, &updated.folder_id)?;
-                Ok((updated, folder.remote_name))
+                let mut queued_uid = None;
+                let mut superseded = 0usize;
+                if let Some(uid) = updated.remote_uid.and_then(|u| u32::try_from(u).ok()) {
+                    let action = SyncAction::SetRead(SetReadPayload {
+                        folder_remote: folder.remote_name.clone(),
+                        remote_uid: uid,
+                        is_read,
+                    });
+                    superseded = db_supersede_pending_set_read(
+                        tx,
+                        &updated.account_id,
+                        &folder.remote_name,
+                        uid,
+                    )?;
+                    db_enqueue_sync_action(
+                        tx,
+                        &NewSyncQueueItem {
+                            id: None,
+                            account_id: updated.account_id.clone(),
+                            action_type: action.action_type().to_owned(),
+                            payload_json: action.to_payload_json()?,
+                            next_retry_at: None,
+                            created_at: None,
+                        },
+                    )?;
+                    queued_uid = Some(uid);
+                }
+                Ok((updated, folder.remote_name, queued_uid, superseded))
             })
             .await?;
 
-        if let Some(uid) = header.remote_uid.and_then(|u| u32::try_from(u).ok()) {
-            let action = SyncAction::SetRead(SetReadPayload {
-                folder_remote,
-                remote_uid: uid,
-                is_read,
-            });
-            enqueue_action(&self.db, header.account_id.clone(), &action, None).await?;
+        debug!(
+            message_id = %header.id,
+            account_id = %header.account_id,
+            folder = %folder_remote,
+            remote_uid = ?queued_uid,
+            is_read = header.is_read,
+            superseded,
+            "updated message read state"
+        );
+        if queued_uid.is_some() {
+            self.outbox_changed.send_replace(());
             self.emit_queue_status(&header.account_id, sink).await;
         }
         self.emit_unread_total(sink).await;

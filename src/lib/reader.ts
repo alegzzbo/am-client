@@ -167,3 +167,86 @@ export function resolveEscapeAction(ctx: EscapeContext): EscapeAction {
   if (ctx.readerId) return "close_reader_window";
   return "none";
 }
+
+export type AutoMarkReadAction =
+  | "reset"
+  | "wait"
+  | "already_handled"
+  | "record_read"
+  | "schedule_mark_read";
+
+export interface AutoMarkReadContext {
+  selectedMessageId: string | null;
+  openedMessageId: string | null;
+  detailMessageId: string | null;
+  detailIsRead: boolean | undefined;
+  isPlaceholderData: boolean;
+  isFetching: boolean;
+}
+
+export function resolveAutoMarkRead(
+  ctx: AutoMarkReadContext,
+): AutoMarkReadAction {
+  if (!ctx.selectedMessageId) return "reset";
+  if (ctx.openedMessageId === ctx.selectedMessageId) return "already_handled";
+  if (
+    ctx.isPlaceholderData ||
+    ctx.isFetching ||
+    ctx.detailMessageId !== ctx.selectedMessageId ||
+    ctx.detailIsRead === undefined
+  ) {
+    return "wait";
+  }
+  return ctx.detailIsRead ? "record_read" : "schedule_mark_read";
+}
+
+export interface ToolbarReadToggle {
+  hasUnread: boolean;
+  nextRead: boolean;
+  targetIds: string[];
+  title: string;
+  shortLabel: string;
+}
+
+export function resolveToolbarReadToggle(
+  header: Pick<MessageHeader, "id" | "folder_id" | "is_read">,
+  threadMessages: readonly Pick<MessageHeader, "id" | "folder_id" | "is_read">[],
+  threadMode: boolean,
+  scopedFolderIds?: readonly string[],
+): ToolbarReadToggle {
+  const unreadIds = new Set<string>();
+  if (!header.is_read) unreadIds.add(header.id);
+  if (threadMode) {
+    const hasScope = Boolean(scopedFolderIds && scopedFolderIds.length > 0);
+    for (const msg of threadMessages) {
+      if (msg.id === header.id) continue; // always trust header.is_read for current message
+      if (
+        hasScope &&
+        !scopedFolderIds!.includes(msg.folder_id) &&
+        msg.folder_id !== header.folder_id
+      ) {
+        continue;
+      }
+      if (!msg.is_read) unreadIds.add(msg.id);
+    }
+  }
+  if (unreadIds.size > 0) {
+    return {
+      hasUnread: true,
+      nextRead: true,
+      targetIds: Array.from(unreadIds),
+      title:
+        unreadIds.size > 1
+          ? "Отметить цепочку прочитанной"
+          : "Отметить прочитанным",
+      shortLabel: "Прочитано",
+    };
+  }
+  return {
+    hasUnread: false,
+    nextRead: false,
+    targetIds: [header.id],
+    title: "Отметить непрочитанным",
+    shortLabel: "Непрочитано",
+  };
+}

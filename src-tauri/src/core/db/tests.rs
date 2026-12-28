@@ -426,8 +426,8 @@ fn messages_attachments_drafts_and_folder_unread_counts() {
         move_message_to_folder(tx, &m2.id, &archive.id, None)?;
         m2_input.folder_id = archive.id.clone();
         m2_input.remote_uid = Some(789);
-        assert!(super::messages::reconcile_move(tx, &m2_input)?);
-        assert!(!super::messages::reconcile_move(tx, &m2_input)?);
+        assert_eq!(super::messages::reconcile_move(tx, &m2_input)?, Some(false));
+        assert_eq!(super::messages::reconcile_move(tx, &m2_input)?, None);
         assert_eq!(get_message_header(tx, &m2.id)?.remote_uid, Some(789));
         assert_eq!(get_folder(tx, &inbox.id)?.unread_count, 0);
         assert_eq!(get_folder(tx, &archive.id)?.unread_count, 1);

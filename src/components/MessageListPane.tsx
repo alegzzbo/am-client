@@ -49,7 +49,7 @@ interface MessageListPaneProps {
   onChangeSelection: (ids: string[], anchorId?: string | null) => void;
   onClearSelection: () => void;
   onBulkAction: (ids: string[], action: BulkActionKind) => void;
-  onToggleRead: (messageId: string, nextRead: boolean) => void;
+  onToggleRead: (messageIds: string | string[], nextRead: boolean) => void;
   onToggleFlag: (messageId: string, nextFlagged: boolean) => void;
   onTogglePin: (messageId: string, nextPinned: boolean) => void;
   listRef?: RefObject<HTMLDivElement | null>;
@@ -147,6 +147,20 @@ export function MessageListPane({
   const allSelected =
     checked.size === orderedIds.length && orderedIds.every(id => checked.has(id));
 
+  const expandBulkReadIds = (ids: string[]) => {
+    const byRep = new Map(items.map((item) => [item.representative.id, item]));
+    const expanded: string[] = [];
+    for (const id of ids) {
+      const item = byRep.get(id);
+      if (item && item.unreadMessageIds.length > 0) {
+        expanded.push(...item.unreadMessageIds);
+      } else {
+        expanded.push(id);
+      }
+    }
+    return Array.from(new Set(expanded));
+  };
+
   const handleRowClick = (e: React.MouseEvent, msgId: string) => {
     if (e.shiftKey) {
       e.preventDefault();
@@ -197,7 +211,11 @@ export function MessageListPane({
 
           <button
             type="button"
-            onClick={() => onBulkAction(selectedMessageIds, { type: "mark_read" })}
+            onClick={() =>
+              onBulkAction(expandBulkReadIds(selectedMessageIds), {
+                type: "mark_read",
+              })
+            }
             title="Отметить прочитанными"
             className="rounded p-1 text-slate-200 hover:bg-slate-800"
           >
@@ -369,6 +387,17 @@ export function MessageListPane({
             const preview = msg.match_snippet
               ? msg.match_snippet.replace(/<\/?mark>/g, "")
               : msg.snippet;
+            const isRowUnread = entry.hasUnreadInThread;
+            const toggleReadIds = isRowUnread
+              ? entry.unreadMessageIds.length > 0
+                ? entry.unreadMessageIds
+                : [msg.id]
+              : [msg.id];
+            const toggleReadLabel = isRowUnread
+              ? entry.unreadMessageIds.length > 1
+                ? "Отметить цепочку прочитанной"
+                : "Отметить прочитанным"
+              : "Отметить непрочитанным";
 
             return (
               <div
@@ -521,20 +550,16 @@ export function MessageListPane({
                     >
                       <button
                         type="button"
-                        onClick={() => onToggleRead(msg.id, !msg.is_read)}
-                        title={
-                          msg.is_read
-                            ? "Отметить непрочитанным"
-                            : "Отметить прочитанным"
-                        }
-                        aria-label={
-                          msg.is_read
-                            ? "Отметить непрочитанным"
-                            : "Отметить прочитанным"
-                        }
+                        onClick={() => onToggleRead(toggleReadIds, isRowUnread)}
+                        title={toggleReadLabel}
+                        aria-label={toggleReadLabel}
                         className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
                       >
-                        <MailOpen className="h-3 w-3" aria-hidden="true" />
+                        {isRowUnread ? (
+                          <MailOpen className="h-3 w-3" aria-hidden="true" />
+                        ) : (
+                          <Mail className="h-3 w-3" aria-hidden="true" />
+                        )}
                       </button>
                       <button
                         type="button"

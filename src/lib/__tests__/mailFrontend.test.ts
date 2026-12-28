@@ -44,7 +44,7 @@ test("settings import validates file type, profile ports and required sections",
 });
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
-import { buildReplyRecipients, finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { buildReplyRecipients, finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveAutoMarkRead, resolveEscapeAction, resolveToolbarReadToggle, shouldOpenSeparate, undoDraft } from "../reader.ts";
 import { useMailStore } from "../../store/useMailStore.ts";
 
 test("cancel waits for the first autosave and discards its draft without another save", async () => {
@@ -1436,4 +1436,191 @@ test("resolveTemplateInsertTarget keeps templates before signature regardless of
   assert.ok(composerSrc.includes("ensureBlockTemplateHtml"));
   assert.ok(composerSrc.includes(".insertContentAt("));
   assert.ok(!composerSrc.includes(".insertContent(renderedHtml)"));
+});
+
+test("read/unread helpers handle keepPreviousData, stale cache, and thread mode accurately", () => {
+  // 1. buildThreadList tracks messageIds and unreadMessageIds in both modes.
+  const olderUnread = makeMessage({
+    id: "older-unread",
+    folder_id: "inbox",
+    thread_id: "conv-1",
+    date_ts: 100,
+    is_read: false,
+  });
+  const latestRead = makeMessage({
+    id: "latest-read",
+    folder_id: "inbox",
+    thread_id: "conv-1",
+    date_ts: 200,
+    is_read: true,
+  });
+  const otherFolderUnread = makeMessage({
+    id: "trash-unread",
+    folder_id: "trash",
+    thread_id: "conv-1",
+    date_ts: 150,
+    is_read: false,
+  });
+  const threaded = buildThreadList([latestRead, olderUnread], true);
+  assert.equal(threaded.length, 1);
+  assert.equal(threaded[0].representative.id, "latest-read");
+  assert.equal(threaded[0].hasUnreadInThread, true);
+  assert.deepEqual(threaded[0].messageIds, ["latest-read", "older-unread"]);
+  assert.deepEqual(threaded[0].unreadMessageIds, ["older-unread"]);
+
+  const flat = buildThreadList([latestRead, olderUnread], false);
+  assert.deepEqual(flat[0].unreadMessageIds, []);
+  assert.deepEqual(flat[1].unreadMessageIds, ["older-unread"]);
+
+  // 2. resolveAutoMarkRead guards placeholder data, stale refetches, and manual toggles.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: null,
+      openedMessageId: "A",
+      detailMessageId: "A",
+      detailIsRead: true,
+      isPlaceholderData: false,
+      isFetching: false,
+    }),
+    "reset",
+  );
+  // Switching from read A to unread B with keepPreviousData must wait, not poison openedMessage.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: "A",
+      detailMessageId: "A",
+      detailIsRead: true,
+      isPlaceholderData: true,
+      isFetching: true,
+    }),
+    "wait",
+  );
+  // Reopening B from stale read cache while refetching must wait.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: null,
+      detailMessageId: "B",
+      detailIsRead: true,
+      isPlaceholderData: false,
+      isFetching: true,
+    }),
+    "wait",
+  );
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: "A",
+      detailMessageId: "B",
+      detailIsRead: undefined,
+      isPlaceholderData: false,
+      isFetching: false,
+    }),
+    "wait",
+  );
+  // Once fresh unread detail arrives, schedule mark read.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: "A",
+      detailMessageId: "B",
+      detailIsRead: false,
+      isPlaceholderData: false,
+      isFetching: false,
+    }),
+    "schedule_mark_read",
+  );
+  // Fresh read detail records handled.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: "A",
+      detailMessageId: "B",
+      detailIsRead: true,
+      isPlaceholderData: false,
+      isFetching: false,
+    }),
+    "record_read",
+  );
+  // Manual click on open message stays already_handled.
+  assert.equal(
+    resolveAutoMarkRead({
+      selectedMessageId: "B",
+      openedMessageId: "B",
+      detailMessageId: "B",
+      detailIsRead: false,
+      isPlaceholderData: false,
+      isFetching: false,
+    }),
+    "already_handled",
+  );
+
+  // 3. resolveToolbarReadToggle handles flat mode, thread scoping, and stale thread entry.
+  assert.deepEqual(
+    resolveToolbarReadToggle(latestRead, [latestRead, olderUnread], false, ["inbox"]),
+    {
+      hasUnread: false,
+      nextRead: false,
+      targetIds: ["latest-read"],
+      title: "Отметить непрочитанным",
+      shortLabel: "Непрочитано",
+    },
+  );
+  assert.deepEqual(
+    resolveToolbarReadToggle(
+      latestRead,
+      [latestRead, olderUnread, otherFolderUnread],
+      true,
+      ["inbox"],
+    ),
+    {
+      hasUnread: true,
+      nextRead: true,
+      targetIds: ["older-unread"],
+      title: "Отметить прочитанным",
+      shortLabel: "Прочитано",
+    },
+  );
+  const latestUnread = { ...latestRead, is_read: false };
+  assert.deepEqual(
+    resolveToolbarReadToggle(
+      latestUnread,
+      [latestUnread, olderUnread, otherFolderUnread],
+      true,
+      ["inbox"],
+    ),
+    {
+      hasUnread: true,
+      nextRead: true,
+      targetIds: ["latest-read", "older-unread"],
+      title: "Отметить цепочку прочитанной",
+      shortLabel: "Прочитано",
+    },
+  );
+  // Always trust header.is_read over a stale entry for the same message ID.
+  const staleLatestInThread = { ...latestRead, is_read: false };
+  assert.equal(
+    resolveToolbarReadToggle(latestRead, [staleLatestInThread], true, ["inbox"]).hasUnread,
+    false,
+  );
+
+  // 4. Verify component wiring uses the new helpers.
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const appSrc = readFileSync(path.resolve(testDir, "../../App.tsx"), "utf8");
+  const toolbarSrc = readFileSync(
+    path.resolve(testDir, "../../components/MessageToolbar.tsx"),
+    "utf8",
+  );
+  const listSrc = readFileSync(
+    path.resolve(testDir, "../../components/MessageListPane.tsx"),
+    "utf8",
+  );
+  assert.ok(appSrc.includes("resolveAutoMarkRead("));
+  assert.ok(appSrc.includes("isPlaceholderData"));
+  assert.ok(appSrc.includes("isFetching"));
+  assert.ok(toolbarSrc.includes("resolveToolbarReadToggle("));
+  assert.ok(listSrc.includes("entry.hasUnreadInThread"));
+  assert.ok(listSrc.includes("entry.unreadMessageIds"));
+  assert.ok(listSrc.includes("expandBulkReadIds("));
 });

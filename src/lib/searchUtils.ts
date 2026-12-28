@@ -8,6 +8,8 @@ export interface ParsedAddress {
 export interface ThreadListItem {
   representative: MessageIndexEntry;
   threadCount: number;
+  messageIds: string[];
+  unreadMessageIds: string[];
   hasUnreadInThread: boolean;
   hasFlaggedInThread: boolean;
   hasPinnedInThread: boolean;
@@ -155,6 +157,8 @@ export function buildThreadList(
   const single = (msg: MessageIndexEntry): ThreadListItem => ({
     representative: msg,
     threadCount: 1,
+    messageIds: [msg.id],
+    unreadMessageIds: msg.is_read ? [] : [msg.id],
     hasUnreadInThread: !msg.is_read,
     hasFlaggedInThread: msg.is_flagged,
     hasPinnedInThread: msg.is_pinned,
@@ -171,6 +175,10 @@ export function buildThreadList(
       continue;
     }
     group.threadCount++;
+    group.messageIds.push(msg.id);
+    if (!msg.is_read) {
+      group.unreadMessageIds.push(msg.id);
+    }
     group.hasUnreadInThread ||= !msg.is_read;
     group.hasFlaggedInThread ||= msg.is_flagged;
     group.hasPinnedInThread ||= msg.is_pinned;

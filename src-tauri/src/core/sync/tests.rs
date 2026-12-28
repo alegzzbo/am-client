@@ -42,6 +42,7 @@ struct MockMailbox {
 }
 
 type RecordedFlagUpdate = (String, u32, Option<bool>, Option<bool>, Option<bool>);
+type ReadFlagsHook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct MockImapClient {
@@ -53,6 +54,7 @@ struct MockImapClient {
     appends: Vec<(String, Option<String>, Vec<u8>)>,
     stall_append: bool,
     fail_next_ops: usize,
+    on_read_flags: Option<ReadFlagsHook>,
 }
 
 impl MockImapClient {
@@ -120,7 +122,11 @@ impl ImapClient for MockImapClient {
 
     async fn read_flags(&mut self, remote_name: &str, uids: &[u32]) -> CoreResult<Vec<(u32, bool)>> {
         let mb = &self.mailboxes[remote_name];
-        Ok(uids.iter().filter_map(|uid| mb.messages.get(uid).map(|m| (*uid, m.is_read))).collect())
+        let flags = uids.iter().filter_map(|uid| mb.messages.get(uid).map(|m| (*uid, m.is_read))).collect();
+        if let Some(hook) = self.on_read_flags.take() {
+            hook();
+        }
+        Ok(flags)
     }
 
     async fn fetch_messages(
@@ -2167,4 +2173,428 @@ async fn discard_draft_cancels_pending_upload_and_removes_early_or_late_imap_cop
         }).unwrap();
         assert!(messages.is_empty());
     }
+}
+
+#[tokio::test]
+async fn set_message_read_supersedes_pending_and_preserves_fifo_order() {
+    use crate::core::db::sync_queue::{fetch_ready_sync_items, mark_completed};
+    use crate::core::events::NoopEventSink;
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::MailService;
+
+    let db = Database::open_in_memory().expect("in-memory db");
+    let account_id = create_test_account(&db, "flags@company.ru");
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let service = MailService::new(
+        db.clone(),
+        Arc::new(InMemorySecretStore::new()),
+        tmp.path().to_path_buf(),
+    );
+
+    let eml = sample_eml_bytes("ReadToggle-2026", "Body text", false);
+    let mut mock_imap = MockImapClient {
+        folders: vec![RemoteFolder {
+            name: "INBOX".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            folder_type: FolderType::Inbox,
+            delimiter: Some("/".to_owned()),
+            selectable: true,
+            has_special_use: false,
+        }],
+        mailboxes: HashMap::from([(
+            "INBOX".to_owned(),
+            MockMailbox {
+                uid_validity: 1,
+                messages: BTreeMap::from([(
+                    10,
+                    RemoteMessage {
+                        uid: 10,
+                        is_read: false,
+                        is_flagged: false,
+                        is_pinned: false,
+                        internal_date_ts: Some(1_797_500_000),
+                        raw_size: eml.len() as i64,
+                        raw_rfc822: eml,
+                    },
+                )]),
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let folders = crate::core::sync::sync_folders(&db, &account_id, &mut mock_imap)
+        .await
+        .expect("sync folders");
+    sync_folder_messages(&db, &account_id, &folders[0].id, &mut mock_imap, None, 100)
+        .await
+        .expect("sync inbox");
+    let msg_id = db
+        .with_conn(|conn| list_messages(conn, &folders[0].id, &MessageListFilter::default()))
+        .expect("list messages")[0]
+        .id
+        .clone();
+
+    service
+        .set_message_read(&msg_id, true, &NoopEventSink)
+        .await
+        .expect("mark read");
+    service
+        .set_message_read(&msg_id, false, &NoopEventSink)
+        .await
+        .expect("mark unread");
+    service
+        .set_message_read(&msg_id, true, &NoopEventSink)
+        .await
+        .expect("mark read again");
+
+    let pending = db
+        .with_conn(|conn| fetch_ready_sync_items(conn, &account_id, i64::MAX, 10))
+        .expect("fetch pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        SyncAction::from_queue_item(&pending[0]).expect("parse action"),
+        SyncAction::SetRead(SetReadPayload {
+            folder_remote: "INBOX".to_owned(),
+            remote_uid: 10,
+            is_read: true,
+        })
+    );
+
+    db.with_tx(|tx| {
+        mark_completed(tx, &pending[0].id)?;
+        enqueue_sync_action(
+            tx,
+            &NewSyncQueueItem {
+                id: Some("zzzz-first".to_owned()),
+                account_id: account_id.clone(),
+                action_type: "set_read".to_owned(),
+                payload_json: r#"{"folder_remote":"INBOX","remote_uid":10,"is_read":false}"#
+                    .to_owned(),
+                next_retry_at: None,
+                created_at: Some(500),
+            },
+        )?;
+        enqueue_sync_action(
+            tx,
+            &NewSyncQueueItem {
+                id: Some("0000-second".to_owned()),
+                account_id: account_id.clone(),
+                action_type: "set_read".to_owned(),
+                payload_json: r#"{"folder_remote":"INBOX","remote_uid":10,"is_read":true}"#
+                    .to_owned(),
+                next_retry_at: None,
+                created_at: Some(500),
+            },
+        )?;
+        Ok(())
+    })
+    .expect("enqueue same-second items");
+
+    let ordered = db
+        .with_conn(|conn| fetch_ready_sync_items(conn, &account_id, 600, 10))
+        .expect("fetch ordered");
+    let ordered_ids: Vec<&str> = ordered.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ordered_ids, vec!["zzzz-first", "0000-second"]);
+}
+
+#[tokio::test]
+async fn read_flags_does_not_revert_local_read_completed_during_fetch() {
+    use crate::core::db::messages::set_message_read;
+    use crate::core::db::sync_queue::{fetch_ready_sync_items, mark_completed};
+    use crate::core::events::NoopEventSink;
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::MailService;
+
+    let db = Database::open_in_memory().expect("in-memory db");
+    let account_id = create_test_account(&db, "race@company.ru");
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let service = MailService::new(
+        db.clone(),
+        Arc::new(InMemorySecretStore::new()),
+        tmp.path().to_path_buf(),
+    );
+
+    let eml10 = sample_eml_bytes("Race-10", "First", false);
+    let eml11 = sample_eml_bytes("Race-11", "Second", false);
+    let mut mock_imap = MockImapClient {
+        folders: vec![RemoteFolder {
+            name: "INBOX".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            folder_type: FolderType::Inbox,
+            delimiter: Some("/".to_owned()),
+            selectable: true,
+            has_special_use: false,
+        }],
+        mailboxes: HashMap::from([(
+            "INBOX".to_owned(),
+            MockMailbox {
+                uid_validity: 1,
+                messages: BTreeMap::from([
+                    (
+                        10,
+                        RemoteMessage {
+                            uid: 10,
+                            is_read: true,
+                            is_flagged: false,
+                            is_pinned: false,
+                            internal_date_ts: Some(1_797_500_000),
+                            raw_size: eml10.len() as i64,
+                            raw_rfc822: eml10,
+                        },
+                    ),
+                    (
+                        11,
+                        RemoteMessage {
+                            uid: 11,
+                            is_read: true,
+                            is_flagged: false,
+                            is_pinned: false,
+                            internal_date_ts: Some(1_797_500_100),
+                            raw_size: eml11.len() as i64,
+                            raw_rfc822: eml11,
+                        },
+                    ),
+                ]),
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let folders = crate::core::sync::sync_folders(&db, &account_id, &mut mock_imap)
+        .await
+        .expect("sync folders");
+    let inbox_id = folders[0].id.clone();
+    sync_folder_messages(&db, &account_id, &inbox_id, &mut mock_imap, None, 100)
+        .await
+        .expect("initial sync");
+
+    let msgs = db
+        .with_conn(|conn| list_messages(conn, &inbox_id, &MessageListFilter::default()))
+        .expect("list messages");
+    let msg10_id = msgs
+        .iter()
+        .find(|m| m.remote_uid == Some(10))
+        .expect("uid 10")
+        .id
+        .clone();
+    let msg11_id = msgs
+        .iter()
+        .find(|m| m.remote_uid == Some(11))
+        .expect("uid 11")
+        .id
+        .clone();
+
+    // Case B: pending set_read for UID 11 exists before read_flags starts.
+    service
+        .set_message_read(&msg11_id, true, &NoopEventSink)
+        .await
+        .expect("queue uid 11 read");
+    let pending_11_id = db
+        .with_conn(|conn| fetch_ready_sync_items(conn, &account_id, i64::MAX, 10))
+        .expect("fetch pending 11")[0]
+        .id
+        .clone();
+
+    // Server returns stale is_read = false for both UIDs while local queue completes mid-FETCH.
+    let mb = mock_imap.mailboxes.get_mut("INBOX").expect("inbox");
+    mb.messages.get_mut(&10).expect("msg 10").is_read = false;
+    mb.messages.get_mut(&11).expect("msg 11").is_read = false;
+
+    let db_hook = db.clone();
+    let acc_hook = account_id.clone();
+    mock_imap.on_read_flags = Some(Box::new(move || {
+        db_hook
+            .with_tx(|tx| {
+                // Case B completes while FETCH is in flight.
+                mark_completed(tx, &pending_11_id)?;
+                // Case A is enqueued after watermark and completes while FETCH is in flight.
+                set_message_read(tx, &msg10_id, true)?;
+                let action = SyncAction::SetRead(SetReadPayload {
+                    folder_remote: "INBOX".to_owned(),
+                    remote_uid: 10,
+                    is_read: true,
+                });
+                let item = enqueue_sync_action(
+                    tx,
+                    &NewSyncQueueItem {
+                        id: None,
+                        account_id: acc_hook,
+                        action_type: action.action_type().to_owned(),
+                        payload_json: action.to_payload_json()?,
+                        next_retry_at: None,
+                        created_at: None,
+                    },
+                )?;
+                mark_completed(tx, &item.id)?;
+                Ok(())
+            })
+            .expect("mid-fetch completion");
+    }));
+
+    sync_folder_messages(&db, &account_id, &inbox_id, &mut mock_imap, None, 100)
+        .await
+        .expect("flag sync");
+
+    let after = db
+        .with_conn(|conn| list_messages(conn, &inbox_id, &MessageListFilter::default()))
+        .expect("messages after sync");
+    assert!(after.iter().all(|m| m.is_read));
+    assert_eq!(
+        db.with_conn(|conn| get_folder(conn, &inbox_id))
+            .expect("folder")
+            .unread_count,
+        0
+    );
+}
+
+#[tokio::test]
+async fn reconcile_move_preserves_local_read_edit_and_enqueues_set_read() {
+    use crate::core::db::messages::move_message_to_folder;
+    use crate::core::events::NoopEventSink;
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::MailService;
+
+    let db = Database::open_in_memory().expect("in-memory db");
+    let account_id = create_test_account(&db, "move@company.ru");
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let service = MailService::new(
+        db.clone(),
+        Arc::new(InMemorySecretStore::new()),
+        tmp.path().to_path_buf(),
+    );
+
+    let eml = sample_eml_bytes("MoveFlag-2026", "Preserved read state", false);
+    let mut mock_imap = MockImapClient {
+        folders: vec![
+            RemoteFolder {
+                name: "INBOX".to_owned(),
+                remote_name: "INBOX".to_owned(),
+                folder_type: FolderType::Inbox,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+            RemoteFolder {
+                name: "Archive".to_owned(),
+                remote_name: "Archive".to_owned(),
+                folder_type: FolderType::Custom,
+                delimiter: Some("/".to_owned()),
+                selectable: true,
+                has_special_use: false,
+            },
+        ],
+        mailboxes: HashMap::from([
+            (
+                "INBOX".to_owned(),
+                MockMailbox {
+                    uid_validity: 1,
+                    messages: BTreeMap::from([(
+                        10,
+                        RemoteMessage {
+                            uid: 10,
+                            is_read: false,
+                            is_flagged: false,
+                            is_pinned: false,
+                            internal_date_ts: Some(1_797_500_000),
+                            raw_size: eml.len() as i64,
+                            raw_rfc822: eml.clone(),
+                        },
+                    )]),
+                },
+            ),
+            (
+                "Archive".to_owned(),
+                MockMailbox {
+                    uid_validity: 2,
+                    messages: BTreeMap::new(),
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let folders = crate::core::sync::sync_folders(&db, &account_id, &mut mock_imap)
+        .await
+        .expect("sync folders");
+    let inbox_id = folders
+        .iter()
+        .find(|f| f.remote_name == "INBOX")
+        .expect("inbox")
+        .id
+        .clone();
+    let archive_id = folders
+        .iter()
+        .find(|f| f.remote_name == "Archive")
+        .expect("archive")
+        .id
+        .clone();
+
+    sync_folder_messages(&db, &account_id, &inbox_id, &mut mock_imap, None, 100)
+        .await
+        .expect("sync inbox");
+    let msg_id = db
+        .with_conn(|conn| list_messages(conn, &inbox_id, &MessageListFilter::default()))
+        .expect("list inbox")[0]
+        .id
+        .clone();
+
+    // Move optimistically (awaiting_move = 1, remote_uid = None), then mark read locally.
+    db.with_tx(|tx| {
+        move_message_to_folder(tx, &msg_id, &archive_id, None)?;
+        Ok(())
+    })
+    .expect("optimistic move");
+    service
+        .set_message_read(&msg_id, true, &NoopEventSink)
+        .await
+        .expect("mark read while awaiting move");
+
+    // Server exposes the moved message under UID 50 with stale is_read = false.
+    mock_imap
+        .mailboxes
+        .get_mut("Archive")
+        .expect("archive mb")
+        .messages
+        .insert(
+            50,
+            RemoteMessage {
+                uid: 50,
+                is_read: false,
+                is_flagged: false,
+                is_pinned: false,
+                internal_date_ts: Some(1_797_500_000),
+                raw_size: eml.len() as i64,
+                raw_rfc822: eml,
+            },
+        );
+    sync_folder_messages(&db, &account_id, &archive_id, &mut mock_imap, None, 100)
+        .await
+        .expect("sync archive");
+
+    let reconciled = db
+        .with_conn(|conn| get_message_header(conn, &msg_id))
+        .expect("header");
+    assert_eq!(reconciled.remote_uid, Some(50));
+    assert!(reconciled.is_read);
+
+    let mock_smtp = MockSmtpClient::default();
+    let report = process_account_queue_once(
+        &db,
+        &account_id,
+        &mut mock_imap,
+        &mock_smtp,
+        None,
+        QueueProcessOptions {
+            now_ts: i64::MAX,
+            batch_size: 10,
+        },
+        BackoffConfig::default(),
+    )
+    .await
+    .expect("drain queue");
+    assert_eq!(report.completed, 1);
+    assert_eq!(
+        mock_imap.flag_updates,
+        vec![("Archive".to_owned(), 50, Some(true), None, None)]
+    );
 }

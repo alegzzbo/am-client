@@ -186,13 +186,43 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
     }
     if !is_initial_sync {
         let fid = folder.id.clone();
-        let cached = db.with_conn_async(move |conn| {
+        let acc_for_flags = account_id.to_owned();
+        let remote_for_flags = folder.remote_name.clone();
+        let (cached, active_set_read, queue_watermark) = db.with_conn_async(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT remote_uid, is_read FROM messages
                  WHERE folder_id = ?1 AND remote_uid IS NOT NULL ORDER BY remote_uid"
             )?;
             let rows = stmt.query_map([fid], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?)
+            let cached = rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+            drop(stmt);
+
+            let mut active_stmt = conn.prepare(
+                "SELECT DISTINCT CAST(json_extract(payload_json, '$.remote_uid') AS INTEGER)
+                 FROM sync_queue
+                 WHERE account_id = ?1
+                   AND status IN ('pending', 'in_progress')
+                   AND action_type = 'set_read'
+                   AND json_extract(payload_json, '$.folder_remote') = ?2
+                   AND json_extract(payload_json, '$.remote_uid') IS NOT NULL"
+            )?;
+            let active_rows = active_stmt.query_map(params![acc_for_flags, remote_for_flags], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            let mut active_set_read = std::collections::HashSet::new();
+            for row in active_rows {
+                if let Ok(uid) = u32::try_from(row?) {
+                    active_set_read.insert(uid);
+                }
+            }
+            drop(active_stmt);
+
+            let queue_watermark: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM sync_queue WHERE account_id = ?1",
+                params![acc_for_flags],
+                |row| row.get(0),
+            )?;
+            Ok((cached, active_set_read, queue_watermark))
         }).await?;
         {
             let (known, missing): (Vec<_>, Vec<_>) = cached.keys().copied()
@@ -201,32 +231,44 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
             for batch in known.chunks(5000) {
                 changes.extend(imap_request("UID FETCH FLAGS", 90, imap.read_flags(&folder.remote_name, batch)).await?);
             }
-            changes.retain(|(uid, read)| cached.get(uid).is_some_and(|old| old != read));
+            changes.retain(|(uid, read)| {
+                !active_set_read.contains(uid) && cached.get(uid).is_some_and(|old| old != read)
+            });
             if !changes.is_empty() || !missing.is_empty() {
                 let fid = folder.id.clone();
                 let remote = folder.remote_name.clone();
-                db.with_tx_async(move |tx| {
+                let updated_flags = db.with_tx_async(move |tx| {
                     let mut remove = tx.prepare(
                         "DELETE FROM messages WHERE folder_id = ?1 AND remote_uid = ?2"
                     )?;
                     for uid in missing {
                         remove.execute(params![fid, uid])?;
                     }
-                    // Keep pending local edits and edits made while FETCH was in flight.
+                    // Keep pending local edits and edits queued or completed while FETCH was in flight.
                     let mut update = tx.prepare(
                         "UPDATE messages SET is_read = ?1 WHERE folder_id = ?2 AND remote_uid = ?3
                          AND is_read <> ?1 AND NOT EXISTS (
                            SELECT 1 FROM sync_queue q WHERE q.account_id = messages.account_id
-                           AND q.status IN ('pending', 'in_progress') AND q.action_type = 'set_read'
+                           AND (q.status IN ('pending', 'in_progress') OR q.rowid > ?5)
+                           AND q.action_type = 'set_read'
                            AND json_extract(q.payload_json, '$.folder_remote') = ?4
                            AND json_extract(q.payload_json, '$.remote_uid') = ?3)"
                     )?;
+                    let mut updated = 0usize;
                     for (uid, read) in changes {
-                        update.execute(params![read, fid, uid, remote])?;
+                        updated += update.execute(params![read, fid, uid, remote, queue_watermark])?;
                     }
                     recalculate_unread_count(tx, &fid)?;
-                    Ok(())
+                    Ok(updated)
                 }).await?;
+                if updated_flags > 0 {
+                    debug!(
+                        account_id = %account_id,
+                        folder = %folder.remote_name,
+                        updated_flags,
+                        "reconciled server Seen flags into local SQLite"
+                    );
+                }
             }
             // Fill gaps in the requested history window without evicting older cached rows.
             let remaining = limit.saturating_sub(uids.len());
@@ -368,9 +410,44 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                             }
                         }
                     }
-                    if crate::core::db::messages::reconcile_move(tx, &header)?
-                        || crate::core::db::messages::reconcile_synced_draft(tx, &header)?
-                    {
+                    if let Some(local_is_read) = crate::core::db::messages::reconcile_move(tx, &header)? {
+                        if local_is_read != item.remote.is_read {
+                            let action = crate::core::sync::SyncAction::SetRead(
+                                crate::core::sync::SetReadPayload {
+                                    folder_remote: folder_remote.clone(),
+                                    remote_uid: item.remote.uid,
+                                    is_read: local_is_read,
+                                },
+                            );
+                            let _ = crate::core::db::sync_queue::supersede_pending_set_read(
+                                tx,
+                                &acc_id,
+                                &folder_remote,
+                                item.remote.uid,
+                            )?;
+                            crate::core::db::sync_queue::enqueue_sync_action(
+                                tx,
+                                &crate::core::db::models::NewSyncQueueItem {
+                                    id: None,
+                                    account_id: acc_id.clone(),
+                                    action_type: action.action_type().to_owned(),
+                                    payload_json: action.to_payload_json()?,
+                                    next_retry_at: None,
+                                    created_at: None,
+                                },
+                            )?;
+                            debug!(
+                                account_id = %acc_id,
+                                folder = %folder_remote,
+                                remote_uid = item.remote.uid,
+                                local_is_read,
+                                server_is_read = item.remote.is_read,
+                                "queued set_read after reconcile_move preserved local read state"
+                            );
+                        }
+                        continue;
+                    }
+                    if crate::core::db::messages::reconcile_synced_draft(tx, &header)? {
                         continue;
                     }
                     if let Some(info) = &item.security {

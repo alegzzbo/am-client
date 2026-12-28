@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { buildReplyRecipients, hasCalendarData, readDelay, resolveEscapeAction, undoDraft, type ReplyScope } from "./lib/reader";
+import { buildReplyRecipients, hasCalendarData, readDelay, resolveAutoMarkRead, resolveEscapeAction, undoDraft, type ReplyScope } from "./lib/reader";
 import { mailboxViews, senderAddress } from "./lib/mailboxView";
 import { mailApi } from "./lib/tauriApi";
 
@@ -783,32 +783,87 @@ export function App({ readerId = null }: { readerId?: string | null }) {
   });
 
   const toggleReadMut = useMutation({
-    mutationFn: ({ id, isRead }: { id: string; isRead: boolean }) =>
-      mailApi.setMessageRead(id, isRead),
+    mutationFn: async ({ ids, isRead }: { ids: string[]; isRead: boolean }) => {
+      const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+      if (uniqueIds.length === 0) return;
+      if (uniqueIds.length === 1) {
+        await mailApi.setMessageRead(uniqueIds[0], isRead);
+        return;
+      }
+      const report = await mailApi.bulkMessageAction({
+        message_ids: uniqueIds,
+        action: { type: isRead ? "mark_read" : "mark_unread" },
+      });
+      if (report.failed > 0) {
+        throw new Error(`Не удалось обновить статус прочтения для ${report.failed} писем`);
+      }
+    },
     onSuccess: () => invalidateMailData(),
     onError: (err) => showToast("error", formatCommandError(err)),
   });
 
   const openedMessage = useRef<string | null>(null);
+  const autoReadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const markRead = toggleReadMut.mutate;
+  const handleToggleRead = useCallback(
+    (messageIds: string | string[], isRead: boolean) => {
+      const ids = Array.isArray(messageIds) ? messageIds : [messageIds];
+      if (selectedMessageId && ids.includes(selectedMessageId)) {
+        if (autoReadTimer.current) {
+          clearTimeout(autoReadTimer.current);
+          autoReadTimer.current = null;
+        }
+        openedMessage.current = selectedMessageId;
+      }
+      markRead({ ids, isRead });
+    },
+    [selectedMessageId, markRead],
+  );
   const delay = readDelay(readerId, filterFlags.unread_only, debouncedQuery);
+  const detailMessageId = selectedDetail?.header.id ?? null;
   const isRead = selectedDetail?.header.is_read;
+  const isPlaceholderData = detailQuery.isPlaceholderData;
+  const isDetailFetching = detailQuery.isFetching;
   useEffect(() => {
-    if (!selectedMessageId || isRead === undefined) {
+    const action = resolveAutoMarkRead({
+      selectedMessageId,
+      openedMessageId: openedMessage.current,
+      detailMessageId,
+      detailIsRead: isRead,
+      isPlaceholderData,
+      isFetching: isDetailFetching,
+    });
+    if (action === "reset") {
       openedMessage.current = null;
       return;
     }
-    if (openedMessage.current === selectedMessageId) return;
-    if (isRead) {
+    if (action === "record_read") {
       openedMessage.current = selectedMessageId;
       return;
     }
-    const timer = setTimeout(() => {
+    if (action !== "schedule_mark_read" || !selectedMessageId) {
+      return;
+    }
+    autoReadTimer.current = setTimeout(() => {
+      autoReadTimer.current = null;
       openedMessage.current = selectedMessageId;
-      markRead({ id: selectedMessageId, isRead: true });
+      markRead({ ids: [selectedMessageId], isRead: true });
     }, delay);
-    return () => clearTimeout(timer);
-  }, [selectedMessageId, isRead, delay, markRead]);
+    return () => {
+      if (autoReadTimer.current) {
+        clearTimeout(autoReadTimer.current);
+        autoReadTimer.current = null;
+      }
+    };
+  }, [
+    selectedMessageId,
+    detailMessageId,
+    isRead,
+    isPlaceholderData,
+    isDetailFetching,
+    delay,
+    markRead,
+  ]);
 
   const toggleFlagMut = useMutation({
     mutationFn: ({ id, isFlagged }: { id: string; isFlagged: boolean }) =>
@@ -2166,8 +2221,21 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             onSelectMessage={handleSelectMessage}
             onChangeSelection={setSelectedMessageIds}
             onClearSelection={clearSelectedMessages}
-            onBulkAction={(ids, action) => bulkActionMut.mutate({ ids, action })}
-            onToggleRead={(id, isRead) => toggleReadMut.mutate({ id, isRead })}
+            onBulkAction={(ids, action) => {
+              if (
+                (action.type === "mark_read" || action.type === "mark_unread") &&
+                selectedMessageId &&
+                ids.includes(selectedMessageId)
+              ) {
+                if (autoReadTimer.current) {
+                  clearTimeout(autoReadTimer.current);
+                  autoReadTimer.current = null;
+                }
+                openedMessage.current = selectedMessageId;
+              }
+              bulkActionMut.mutate({ ids, action });
+            }}
+            onToggleRead={handleToggleRead}
             onToggleFlag={(id, isFlagged) =>
               toggleFlagMut.mutate({ id, isFlagged })
             }
@@ -2242,6 +2310,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             highlightTerms={highlightTerms}
             threadMessages={threadQuery.data ?? []}
             threadMode={threadMode}
+            scopedFolderIds={isSearchActive ? undefined : memberIds}
             threadExpanded={threadExpanded}
             onToggleThreadExpanded={toggleThreadExpanded}
             icsInvites={isCurrentDetail ? (messageIcsQuery.data ?? []) : []}
@@ -2294,7 +2363,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             }}
             onReply={handleReply}
             onForward={handleForward}
-            onToggleRead={(id, isRead) => toggleReadMut.mutate({ id, isRead })}
+            onToggleRead={handleToggleRead}
             onToggleFlag={(id, isFlagged) =>
               toggleFlagMut.mutate({ id, isFlagged })
             }

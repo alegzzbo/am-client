@@ -82,7 +82,7 @@ pub fn fetch_ready_sync_items(
          WHERE account_id = ?1
            AND status = 'pending'
            AND (next_retry_at IS NULL OR next_retry_at <= ?2)
-         ORDER BY created_at ASC, id ASC
+         ORDER BY created_at ASC, rowid ASC
          LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -172,7 +172,7 @@ pub fn list_sync_items(
         "SELECT id, account_id, action_type, '{}' AS payload_json, status, retry_count,
                 last_error, next_retry_at, created_at
          FROM sync_queue WHERE account_id = ?1
-         ORDER BY created_at DESC, id DESC LIMIT ?2",
+         ORDER BY created_at DESC, rowid DESC LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![account_id, limit_i64], map_sync_item)?;
     let mut items = Vec::new();
@@ -259,4 +259,23 @@ pub fn supersede_pending_draft_syncs(
     )?;
 
     Ok(collected)
+}
+
+/// Removes superseded pending `set_read` items for the same `(account_id, folder_remote, remote_uid)`.
+pub fn supersede_pending_set_read(
+    conn: &Connection,
+    account_id: &str,
+    folder_remote: &str,
+    remote_uid: u32,
+) -> CoreResult<usize> {
+    let deleted = conn.execute(
+        "DELETE FROM sync_queue
+         WHERE account_id = ?1
+           AND status = 'pending'
+           AND action_type = 'set_read'
+           AND json_extract(payload_json, '$.folder_remote') = ?2
+           AND json_extract(payload_json, '$.remote_uid') = ?3",
+        params![account_id, folder_remote, remote_uid],
+    )?;
+    Ok(deleted)
 }
