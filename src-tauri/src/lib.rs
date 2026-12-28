@@ -129,6 +129,7 @@ pub fn run() {
             commands::mail::open_message_window,
             commands::mail::list_thread_messages,
             commands::mail::save_draft,
+            commands::mail::discard_draft,
             commands::mail::get_attachment,
             commands::mail::preview_attached_email,
             commands::mail::attachment_bytes,

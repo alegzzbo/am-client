@@ -1447,6 +1447,16 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     [activeAccount, activeSignatures, openComposer],
   );
 
+  const discardDraft = useMutation({
+    mutationFn: ({ accountId, draftId }: { accountId: string; draftId: string }) =>
+      mailApi.discardDraft(accountId, draftId),
+    onSuccess: (_, { draftId }) => {
+      if (!readerId && useMailStore.getState().selectedMessageId === draftId) setSelectedMessage(null);
+      queryClient.removeQueries({ queryKey: ["messageDetail", draftId] });
+      invalidateMailData();
+    },
+  });
+
   const handleSaveDraft = useCallback(
     async (req: SaveDraftRequest): Promise<string | null> => {
       if (!tauriReady) return null;
@@ -2191,6 +2201,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
               hasBlockingOverlay={hasBlockingOverlay}
               onUpdateDraft={updateComposer}
               onSaveDraft={handleSaveDraft}
+              onDiscardDraft={(accountId, draftId) => discardDraft.mutateAsync({ accountId, draftId })}
               onSend={async (req) => {
                 try {
                   await sendEmailMut.mutateAsync(req);

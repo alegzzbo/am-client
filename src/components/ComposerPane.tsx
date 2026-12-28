@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { EditorContent, Node as TiptapNode, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { plainTextToSlice } from "../lib/pastePlainText";
-import { resolveEscapeAction } from "../lib/reader";
+import { finishDraft, resolveEscapeAction, type DraftCloseAction } from "../lib/reader";
 import { formatCommandError } from "../lib/tauriApi";
 import { senderAddress } from "../lib/mailboxView";
 import {
@@ -68,6 +68,7 @@ interface ComposerPaneProps {
   hasBlockingOverlay?: boolean;
   onUpdateDraft: (patch: Partial<ComposerDraft>) => void;
   onSaveDraft: (req: SaveDraftRequest) => Promise<string | null>;
+  onDiscardDraft: (accountId: string, draftId: string) => Promise<void>;
   onSend: (req: SendEmailRequest) => Promise<void>;
   onOpenTemplatesManager: () => void;
   onOpenSignaturesManager: (insert: (signature: Signature) => void) => void;
@@ -96,6 +97,7 @@ export function ComposerPane({
   hasBlockingOverlay = false,
   onUpdateDraft,
   onSaveDraft,
+  onDiscardDraft,
   onSend,
   onOpenTemplatesManager,
   onOpenSignaturesManager,
@@ -123,6 +125,9 @@ export function ComposerPane({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRef = useRef(false);
   const closingRef = useRef(false);
+  const [closing, setClosing] = useState(false);
+  const initialDraftId = useRef(draft.draftId);
+  const lastSavedId = useRef(draft.draftId);
   const pastePlainTextRef = useRef(pastePlainText);
   pastePlainTextRef.current = pastePlainText;
 
@@ -188,16 +193,8 @@ export function ComposerPane({
   };
 
   // Debounced auto-save draft into local SQLite & IMAP queue.
-  const queueDraftSave = (immediate = false): Promise<string | null> => {
-    if (!editor || editor.isDestroyed || isSending) return Promise.resolve(draft.draftId);
-    const hasContent =
-      draft.to.trim().length > 0 ||
-      draft.cc.trim().length > 0 ||
-      draft.subject.trim().length > 0 ||
-      editor.getText().trim().length > 0;
-    if (!hasContent) {
-      return immediate ? (saving.current ?? Promise.resolve(draft.draftId)) : Promise.resolve(draft.draftId);
-    }
+  const queueDraftSave = (): Promise<string | null> => {
+    if (!editor || editor.isDestroyed || isSending) return Promise.resolve(null);
     const request: SaveDraftRequest = {
       protection,
       account_id: account.id,
@@ -212,16 +209,17 @@ export function ComposerPane({
     };
     dirtyRef.current = false;
     const previous = saving.current;
-    const save = previous
-      ? previous.then((id) => onSaveDraft({ ...request, draft_id: id ?? request.draft_id }))
-      : onSaveDraft(request);
-    saving.current = save;
-    return save.then((savedId) => {
+    const save = (async () => {
+      await previous;
+      const savedId = await onSaveDraft({ ...request, draft_id: lastSavedId.current });
+      if (savedId) lastSavedId.current = savedId;
       if (editor.isDestroyed) return savedId;
-      if (savedId && savedId !== draft.draftId) {
-        onUpdateDraft({ draftId: savedId });
+      if (!savedId) {
+        dirtyRef.current = true;
+        return null;
       }
-      if (savedId) {
+      if (savedId !== draft.draftId) onUpdateDraft({ draftId: savedId });
+      if (!closingRef.current) {
         setDraftSavedAt(
           new Date().toLocaleTimeString("ru-RU", {
             hour: "2-digit",
@@ -230,16 +228,39 @@ export function ComposerPane({
         );
       }
       return savedId;
-    });
+    })();
+    saving.current = save;
+    return save;
   };
 
-  const flushDraftSave = async (): Promise<void> => {
-    if (isSending || sending.current) return;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
+  const hasDraftContent = () => Boolean(
+    draft.to.trim() || draft.cc.trim() || draft.subject.trim() || editor?.getText().trim()
+  );
+
+  const closeEditor = async (action: DraftCloseAction) => {
+    if (closingRef.current || sending.current || isSending) return;
+    if (action === "discard" && initialDraftId.current &&
+        !window.confirm("Удалить открытый черновик с компьютера и почтового сервера? Это действие нельзя отменить.")) return;
+    closingRef.current = true;
+    setClosing(true);
+    setError(null);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    try {
+      await finishDraft(action, {
+        pending: saving.current,
+        lastId: () => lastSavedId.current,
+        dirty: dirtyRef.current,
+        hasContent: hasDraftContent(),
+        save: queueDraftSave,
+        discard: (id) => onDiscardDraft(account.id, id),
+      });
+      onClose();
+    } catch (err) {
+      closingRef.current = false;
+      setClosing(false);
+      setError(formatCommandError(err));
     }
-    await queueDraftSave(true);
   };
 
   const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -284,18 +305,8 @@ export function ComposerPane({
       setShowSendLater(false);
       return;
     }
-    if (isSending || closingRef.current) return;
     e.preventDefault();
-    closingRef.current = true;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (dirtyRef.current) {
-      void flushDraftSave().finally(onClose);
-    } else {
-      onClose();
-    }
+    void closeEditor("close");
   };
 
   useEffect(() => {
@@ -305,18 +316,14 @@ export function ComposerPane({
   }, []);
 
   useEffect(() => {
-    if (!editor || editor.isDestroyed || isSending) return;
+    if (!editor || editor.isDestroyed || isSending || closingRef.current) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    const hasContent =
-      draft.to.trim().length > 0 ||
-      draft.cc.trim().length > 0 ||
-      draft.subject.trim().length > 0 ||
-      (editor?.getText().trim().length ?? 0) > 0;
-    if (!hasContent) return;
+    if (lastSavedId.current && !dirtyRef.current) return;
+    if (!hasDraftContent()) return;
 
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
-      void queueDraftSave(false);
+      if (!closingRef.current && !sending.current) void queueDraftSave();
     }, 1500);
 
     return () => {
@@ -353,7 +360,7 @@ export function ComposerPane({
     scheduledSendAtTs?: number | null,
   ) => {
     e?.preventDefault();
-    if (!editor || editor.isDestroyed || isSending || loadingFiles || sending.current) return;
+    if (!editor || editor.isDestroyed || isSending || loadingFiles || sending.current || closingRef.current) return;
     setError(null);
 
     const { to, cc, bcc } = uniqueRecipients(draft.to, draft.cc, draft.bcc);
@@ -368,7 +375,8 @@ export function ComposerPane({
     setSubmitting(true);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     try {
-      const draftId = (await saving.current) ?? draft.draftId;
+      await saving.current;
+      const draftId = lastSavedId.current;
       if (editor.isDestroyed) return;
       await onSend({
         account_id: account.id,
@@ -420,12 +428,8 @@ export function ComposerPane({
         </div>
         <button
           type="button"
-          onClick={() => {
-            if (closingRef.current) return;
-            closingRef.current = true;
-            void flushDraftSave().finally(onClose);
-          }}
-          disabled={isSending}
+          onClick={() => void closeEditor("save")}
+          disabled={isSending || closing}
           aria-label="Закрыть редактор"
           className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
         >
@@ -434,7 +438,7 @@ export function ComposerPane({
       </header>
 
       <form
-        inert={isSending}
+        inert={isSending || closing}
         onSubmit={handleSubmit}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
@@ -869,8 +873,9 @@ export function ComposerPane({
           <div className="relative flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
-              disabled={isSending}
+              onClick={() => void closeEditor("discard")}
+              title="Отменить создание письма и удалить черновик"
+              disabled={isSending || closing}
               className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
             >
               Отмена
@@ -878,12 +883,8 @@ export function ComposerPane({
 
             <button
               type="button"
-              onClick={() => {
-                if (closingRef.current) return;
-                closingRef.current = true;
-                void flushDraftSave().finally(onClose);
-              }}
-              disabled={isSending || loadingFiles}
+              onClick={() => void closeEditor("save")}
+              disabled={isSending || closing || loadingFiles}
               title="Сохранить черновик и закрыть редактор"
               className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
             >

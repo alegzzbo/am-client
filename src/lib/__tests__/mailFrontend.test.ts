@@ -44,8 +44,45 @@ test("settings import validates file type, profile ports and required sections",
 });
 import assert from "node:assert/strict";
 import { draggedIds, droppedIds } from "../messageDrag.ts";
-import { hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
+import { finishDraft, hasCalendarData, messageFromWindow, readDelay, resolveEscapeAction, shouldOpenSeparate, undoDraft } from "../reader.ts";
 import { useMailStore } from "../../store/useMailStore.ts";
+
+test("cancel waits for the first autosave and discards its draft without another save", async () => {
+  const deleted: string[] = [];
+  const draft = {
+    pending: null, lastId: () => null, dirty: true, hasContent: true,
+    save: async () => assert.fail("cancel must not save"),
+    discard: async (id: string) => { deleted.push(id); },
+  };
+  await finishDraft("discard", draft);
+  assert.deepEqual(deleted, []);
+  let saved!: (id: string) => void;
+  const pending = new Promise<string>(resolve => { saved = resolve; });
+  const result = finishDraft("discard", { ...draft, pending });
+  assert.deepEqual(deleted, []);
+  saved("autosaved");
+  await result;
+  assert.deepEqual(deleted, ["autosaved"]);
+  await assert.rejects(finishDraft("discard", {
+    ...draft, lastId: () => "existing", discard: async () => { throw new Error("busy"); },
+  }), /busy/);
+});
+
+test("save keeps a clean autosave, flushes later edits once, and reports write failures", async () => {
+  let saves = 0;
+  const draft = {
+    pending: Promise.resolve("existing"), lastId: () => null, dirty: false, hasContent: true,
+    save: async () => { saves++; return "existing"; },
+    discard: async () => assert.fail("save must not discard"),
+  };
+  await finishDraft("save", draft);
+  assert.equal(saves, 0);
+  await finishDraft("save", { ...draft, dirty: true });
+  assert.equal(saves, 1);
+  await assert.rejects(finishDraft("save", {
+    ...draft, pending: Promise.resolve(null), save: async () => null,
+  }), /не сохранён/);
+});
 
 test("reader stays on its message and the main composer survives navigation", () => {
   assert.equal(messageFromWindow("main"), null);

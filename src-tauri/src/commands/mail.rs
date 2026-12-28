@@ -205,6 +205,15 @@ pub async fn list_thread_messages(
 }
 
 #[tauri::command]
+pub async fn discard_draft(
+    state: State<'_, AppState>,
+    account_id: String,
+    draft_id: String,
+) -> Result<(), CommandError> {
+    state.service.discard_draft(account_id, draft_id).await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn save_draft(
     state: State<'_, AppState>,
     request: SaveDraftRequest,

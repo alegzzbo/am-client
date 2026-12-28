@@ -317,6 +317,7 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
         let acc_id = account_id.to_owned();
         let fid = folder.id.clone();
         let folder_name_for_notif = folder.name.clone();
+        let folder_remote = folder.remote_name.clone();
         let folder_type_for_notif = folder.folder_type;
         let validity_to_store = remote_uid_validity.or(folder.uid_validity);
         let batch_candidates = db
@@ -341,6 +342,31 @@ pub(crate) async fn sync_folder_messages_cached<I: ImapClient + ?Sized>(
                     )?;
                     if item.remote.raw_size > 0 {
                         header.raw_size = item.remote.raw_size;
+                    }
+                    if folder_type_for_notif == crate::core::db::models::FolderType::Drafts {
+                        // History backfill can fetch a UID again before the queued deletion runs.
+                        let deleting: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sync_queue
+                             WHERE account_id = ?1 AND action_type = 'delete_message'
+                               AND status IN ('pending', 'in_progress')
+                               AND json_extract(payload_json, '$.folder_remote') = ?2
+                               AND json_extract(payload_json, '$.remote_uid') = ?3)",
+                            params![acc_id, folder_remote, item.remote.uid],
+                            |row| row.get(0),
+                        )?;
+                        if deleting {
+                            continue;
+                        }
+                        if let Some(id) = header.message_id_header.as_deref().filter(|id| id.starts_with("<draft-")) {
+                            let discarded = tx.execute(
+                                "DELETE FROM discarded_draft_revisions WHERE account_id = ?1 AND message_id_header = ?2",
+                                params![acc_id, id],
+                            )?;
+                            if discarded != 0 {
+                                super::enqueue_draft_delete(tx, &acc_id, &folder_remote, item.remote.uid)?;
+                                continue;
+                            }
+                        }
                     }
                     if crate::core::db::messages::reconcile_move(tx, &header)?
                         || crate::core::db::messages::reconcile_synced_draft(tx, &header)?

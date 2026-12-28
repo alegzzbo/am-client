@@ -184,7 +184,7 @@ fn migrations_are_idempotent_and_persist_on_disk() {
 
     let db = Database::open(&db_path).expect("open file db");
     db.with_conn(|conn| {
-        assert_eq!(current_schema_version(conn)?, 22);
+        assert_eq!(current_schema_version(conn)?, 23);
         for table in [
             "accounts",
             "folders",
@@ -209,6 +209,7 @@ fn migrations_are_idempotent_and_persist_on_disk() {
             "attachments_fts",
             "oauth_provider_apps",
             "message_security",
+            "discarded_draft_revisions",
         ] {
             let exists: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
@@ -242,11 +243,11 @@ fn migrations_are_idempotent_and_persist_on_disk() {
     let db2 = Database::open(&db_path).expect("reopen file db");
     let mut conn = rusqlite::Connection::open(&db_path).expect("raw open");
     run_migrations(&mut conn).expect("idempotent rerun");
-    assert_eq!(current_schema_version(&conn).expect("version"), 22);
+    assert_eq!(current_schema_version(&conn).expect("version"), 23);
 
     db2.with_conn(|c| {
         let count: i64 = c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
-        assert_eq!(count, 22);
+        assert_eq!(count, 23);
         Ok(())
     })
     .expect("migrations count");

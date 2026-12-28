@@ -33,6 +33,31 @@ export function undoDraft(draft: ComposerDraft, sent: SendEmailRequest): Compose
   };
 }
 
+export type DraftCloseAction = "discard" | "save" | "close";
+
+export async function finishDraft(action: DraftCloseAction, draft: {
+  pending: Promise<string | null> | null;
+  lastId: () => string | null;
+  dirty: boolean;
+  hasContent: boolean;
+  save: () => Promise<string | null>;
+  discard: (id: string) => Promise<void>;
+}) {
+  // A first autosave can assign the ID while the editor is closing.
+  const saved = await draft.pending;
+  const id = saved ?? draft.lastId();
+  if (action === "discard") {
+    if (id) await draft.discard(id);
+    return;
+  }
+  const retry = draft.pending !== null && !saved;
+  if (draft.dirty || retry || (action === "save" && !id)) {
+    if ((draft.hasContent || id) && !(await draft.save())) {
+      throw new Error("Черновик не сохранён. Повторите попытку.");
+    }
+  }
+}
+
 export type EscapeAction = "none" | "close_composer" | "close_reader_window";
 
 export interface EscapeContext {

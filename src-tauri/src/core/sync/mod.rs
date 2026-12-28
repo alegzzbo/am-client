@@ -164,6 +164,28 @@ impl SyncAction {
     }
 }
 
+/// Queue the server deletion in the same transaction that removes a draft locally.
+pub(crate) fn enqueue_draft_delete(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    folder_remote: &str,
+    remote_uid: u32,
+) -> CoreResult<()> {
+    let action = SyncAction::DeleteMessage(DeleteMessagePayload {
+        folder_remote: folder_remote.to_owned(),
+        remote_uid,
+    });
+    enqueue_sync_action(conn, &NewSyncQueueItem {
+        id: None,
+        account_id: account_id.to_owned(),
+        action_type: action.action_type().to_owned(),
+        payload_json: action.to_payload_json()?,
+        next_retry_at: None,
+        created_at: None,
+    })?;
+    Ok(())
+}
+
 /// Persists a [`SyncAction`] into the account's `sync_queue`.
 pub async fn enqueue_action(
     db: &Database,

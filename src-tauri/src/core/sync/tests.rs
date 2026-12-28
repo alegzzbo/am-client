@@ -2091,4 +2091,80 @@ async fn encrypted_draft_keeps_options_and_never_queues_plaintext_append() {
         "SELECT COUNT(*) FROM sync_queue WHERE action_type = ?1", ["sync_draft"], |r| r.get(0),
     )?)).unwrap();
     assert_eq!(queued, 0);
+    service.discard_draft(draft.header.account_id.clone(), draft.header.id.clone()).await.unwrap();
+    assert!(matches!(service.get_message_detail(&draft.header.id).await, Err(CoreError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn discard_draft_cancels_pending_upload_and_removes_early_or_late_imap_copy() {
+    use crate::core::secrets::InMemorySecretStore;
+    use crate::core::service::{MailService, SaveDraftRequest};
+
+    for (uploaded, synced, edited) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let db = Database::open_in_memory().unwrap();
+        let account_id = create_test_account(&db, "sender@example.org");
+        let tmp = tempfile::tempdir().unwrap();
+        let service = MailService::new(
+            db.clone(), Arc::new(InMemorySecretStore::new()), tmp.path().to_path_buf(),
+        );
+        let draft = service.save_draft(SaveDraftRequest {
+            account_id: account_id.clone(), protection: None, draft_id: None,
+            to: vec!["peer@example.org".into()], cc: vec![], in_reply_to: None,
+            references: None, subject: "Draft".into(), text_plain: Some("Body".into()), text_html: None,
+        }).await.unwrap().header;
+        let mut imap = MockImapClient::default();
+        let smtp = MockSmtpClient::default();
+        let options = || QueueProcessOptions { now_ts: 1000, batch_size: 10 };
+        assert!(matches!(
+            service.discard_draft("other".into(), draft.id.clone()).await,
+            Err(CoreError::InvalidInput(_))
+        ));
+        if uploaded {
+            process_account_queue_once(
+                &db, &account_id, &mut imap, &smtp, None, options(), BackoffConfig::default(),
+            ).await.unwrap();
+            let raw = imap.appends[0].2.clone();
+            imap.mailboxes.insert("Drafts".into(), MockMailbox {
+                uid_validity: 1,
+                messages: BTreeMap::from([(42, RemoteMessage {
+                    uid: 42, is_read: true, is_flagged: false, is_pinned: false,
+                    internal_date_ts: None, raw_size: raw.len() as i64, raw_rfc822: raw,
+                })]),
+            });
+        }
+        if synced {
+            sync_folder_messages(&db, &account_id, &draft.folder_id, &mut imap, None, 100).await.unwrap();
+            assert_eq!(service.get_message_detail(&draft.id).await.unwrap().header.remote_uid, Some(42));
+        }
+        if edited {
+            service.save_draft(SaveDraftRequest {
+                account_id: account_id.clone(), protection: None, draft_id: Some(draft.id.clone()),
+                to: vec!["peer@example.org".into()], cc: vec![], in_reply_to: None,
+                references: None, subject: "Edited".into(), text_plain: Some("New".into()), text_html: None,
+            }).await.unwrap();
+        }
+        service.discard_draft(account_id.clone(), draft.id.clone()).await.unwrap();
+        if uploaded {
+            // Cover both late APPEND discovery and history backfill before DELETE runs.
+            sync_folder_messages(&db, &account_id, &draft.folder_id, &mut imap, None, 100).await.unwrap();
+        }
+        process_account_queue_once(
+            &db, &account_id, &mut imap, &smtp, None, options(), BackoffConfig::default(),
+        ).await.unwrap();
+        assert_eq!(imap.appends.len(), usize::from(uploaded));
+        if uploaded {
+            assert_eq!(imap.deletes, vec![("Drafts".to_owned(), 42)]);
+        } else {
+            assert!(imap.deletes.is_empty());
+        }
+        let messages = db.with_conn(|conn| {
+            list_messages(conn, &draft.folder_id, &MessageListFilter::default())
+        }).unwrap();
+        assert!(messages.is_empty());
+    }
 }

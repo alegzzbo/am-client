@@ -180,6 +180,8 @@ export const mailApi = {
     invoke<void>("open_message_window", { messageId }),
   listThreadMessages: (accountId: string, threadId: string) =>
     invoke<MessageHeader[]>("list_thread_messages", { accountId, threadId }),
+  discardDraft: (accountId: string, draftId: string) =>
+    invoke<void>("discard_draft", { accountId, draftId }),
   saveDraft: (request: SaveDraftRequest) =>
     invoke<MessageDetail>("save_draft", { request }),
   getAttachment: (attachmentId: string) =>

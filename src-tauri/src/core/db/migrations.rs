@@ -495,6 +495,19 @@ CREATE TABLE message_security (
 );
 "#,
     },
+    Migration {
+        version: 23,
+        name: "discarded_draft_revisions",
+        sql: r#"
+CREATE TABLE discarded_draft_revisions (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id_header TEXT NOT NULL,
+    discarded_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (account_id, message_id_header)
+);
+CREATE INDEX discarded_draft_age ON discarded_draft_revisions(discarded_at);
+"#,
+    },
 ];
 
 /// Applies any pending schema migrations inside exclusive transactions.

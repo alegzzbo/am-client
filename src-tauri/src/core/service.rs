@@ -1119,6 +1119,43 @@ impl MailService {
             .await
     }
 
+    // Retire one revision on both edit and discard. APPEND can finish before
+    // IMAP has reported its UID, including while a newer revision is saved.
+    fn retire_draft_revision(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: &str,
+        draft_id: &str,
+    ) -> CoreResult<Vec<String>> {
+        let header = db_get_message_header(tx, draft_id)?;
+        let folder = db_get_folder(tx, &header.folder_id)?;
+        if header.account_id != account_id || folder.folder_type != FolderType::Drafts {
+            return Err(CoreError::InvalidInput(
+                "Письмо больше не находится в черновиках этого ящика".into(),
+            ));
+        }
+
+        let mut revisions = db_supersede_pending_draft_syncs(tx, account_id, draft_id)?;
+        if let Some(uid) = header.remote_uid {
+            let uid = u32::try_from(uid)
+                .map_err(|_| CoreError::InvalidInput("Некорректный UID черновика".into()))?;
+            crate::core::sync::enqueue_draft_delete(tx, account_id, &folder.remote_name, uid)?;
+        } else if let Some(id) = header.message_id_header.filter(|id| id.starts_with("<draft-")) {
+            tx.execute(
+                "DELETE FROM discarded_draft_revisions WHERE discarded_at < ?1",
+                [now_unix_secs() - 30 * 86400],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO discarded_draft_revisions(account_id, message_id_header)
+                 VALUES (?1, ?2)",
+                rusqlite::params![account_id, id],
+            )?;
+            if !revisions.contains(&id) {
+                revisions.push(id);
+            }
+        }
+        Ok(revisions)
+    }
+
     pub async fn save_draft(&self, mut req: SaveDraftRequest) -> CoreResult<MessageDetail> {
         let saved = self
             .db
@@ -1144,45 +1181,10 @@ impl MailService {
                     )?,
                 };
 
-                let existing_info: Option<(String, Option<i64>, Option<String>)> =
-                    match req.draft_id.as_deref() {
-                        Some(draft_id) => {
-                            let row: Option<(String, Option<i64>, Option<String>)> =
-                                rusqlite::OptionalExtension::optional(tx.query_row(
-                                    "SELECT folder_id, remote_uid, message_id_header
-                                     FROM messages
-                                     WHERE id = ?1 AND account_id = ?2",
-                                    rusqlite::params![draft_id, &req.account_id],
-                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                                ))?;
-                            row
-                        }
-                        None => None,
-                    };
-
-                let mut old_unsynced_msg_id: Option<String> = None;
-                if let Some((old_folder_id, old_remote_uid, old_msg_id)) = existing_info {
-                    if let Some(old_uid) = old_remote_uid.and_then(|u| u32::try_from(u).ok()) {
-                        let old_folder = db_get_folder(tx, &old_folder_id)?;
-                        let del_action = SyncAction::DeleteMessage(DeleteMessagePayload {
-                            folder_remote: old_folder.remote_name,
-                            remote_uid: old_uid,
-                        });
-                        crate::core::db::sync_queue::enqueue_sync_action(
-                            tx,
-                            &crate::core::db::models::NewSyncQueueItem {
-                                id: None,
-                                account_id: req.account_id.clone(),
-                                action_type: del_action.action_type().to_owned(),
-                                payload_json: del_action.to_payload_json()?,
-                                next_retry_at: None,
-                                created_at: None,
-                            },
-                        )?;
-                    } else {
-                        old_unsynced_msg_id = old_msg_id;
-                    }
-                }
+                let superseded = match req.draft_id.as_deref() {
+                    Some(id) => Self::retire_draft_revision(tx, &req.account_id, id)?,
+                    None => Vec::new(),
+                };
 
                 let display_trimmed = account.display_name.trim();
                 let from_addr = crate::core::mime::EmailAddress {
@@ -1256,14 +1258,6 @@ impl MailService {
                     &[],
                 )?;
 
-                let mut superseded =
-                    db_supersede_pending_draft_syncs(tx, &req.account_id, &detail.header.id)?;
-                if let Some(prev_id) = old_unsynced_msg_id.filter(|s| !s.trim().is_empty()) {
-                    if !superseded.contains(&prev_id) {
-                        superseded.push(prev_id);
-                    }
-                }
-
                 let local_only = req.protection.as_ref().is_some_and(|o| o.encrypted());
                 tx.execute(
                     "INSERT OR REPLACE INTO message_security(message_id, draft_options, local_only) VALUES (?1, ?2, ?3)",
@@ -1296,6 +1290,19 @@ impl MailService {
             .await?;
         self.outbox_changed.send_replace(());
         Ok(saved)
+    }
+
+    pub async fn discard_draft(&self, account_id: String, draft_id: String) -> CoreResult<()> {
+        self.db.with_tx_async(move |tx| {
+            match Self::retire_draft_revision(tx, &account_id, &draft_id) {
+                Ok(_) => {}
+                Err(CoreError::NotFound(_)) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            db_delete_message(tx, &draft_id)
+        }).await?;
+        self.outbox_changed.send_replace(());
+        Ok(())
     }
 
     async fn fetch_original(&self, id: String) -> CoreResult<(MessageHeader, u32, Vec<u8>)> {
