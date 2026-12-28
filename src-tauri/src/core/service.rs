@@ -2081,7 +2081,7 @@ impl MailService {
     }
 
     pub fn recover_interrupted_queue(&self) -> CoreResult<InterruptedQueueRecovery> {
-        self.db.with_tx(db_recover_interrupted_sync_items)
+        self.db.with_tx(|tx| db_recover_interrupted_sync_items(tx))
     }
 
     pub async fn get_sync_status(&self, account_id: &str) -> CoreResult<SyncStatusSummary> {
