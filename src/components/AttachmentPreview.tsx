@@ -6,7 +6,8 @@ import type { AttachedEmail, Attachment } from "../types/mail";
 import { SafeHtmlFrame } from "./SafeHtmlFrame";
 import { CopyAttachment } from "./CopyAttachment";
 
-export function AttachmentPreview({ file, initialError, onClose }: {
+export function AttachmentPreview({ file, initialError, onClose, onMailto }: {
+  onMailto: (href: string) => string | null;
   file: Pick<Attachment, "id" | "content_type" | "filename">; initialError: string; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -111,6 +112,11 @@ export function AttachmentPreview({ file, initialError, onClose }: {
             attachments={mail.attachments.map((part, i) => ({ ...part, id: String(i) }))}
             loadPart={(id) => mailApi.attachmentBytes(file.id, Number(id))}
             allowExternalImages={showImages} onAllowForMessage={() => setShowImages(true)}
+            onMailto={href => {
+              const problem = onMailto(href);
+              if (problem) setOpenError(problem);
+              else onClose();
+            }}
             senderEmail="" onAllowForSender={() => {}} originalColors={false} onEscape={onClose} />
             : <pre className="font-sans whitespace-pre-wrap">{mail.text_plain}</pre>}
         </article>

@@ -10,6 +10,7 @@ import type { ExecutablePaletteItem } from "./components/CommandPaletteModal";
 import { MessageListPane } from "./components/MessageListPane";
 import { ReadingPane } from "./components/ReadingPane";
 import { AttachmentPreview } from "./components/AttachmentPreview";
+import { mailtoDraft } from "./lib/mailto";
 import { opensInWindows } from "./lib/attachmentUtils";
 import { droppedIds } from "./lib/messageDrag";
 import { SearchToolbar } from "./components/SearchToolbar";
@@ -1365,6 +1366,17 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     });
   }, [activeAccount, activeSignatures, openAccountModal, openComposer, showToast]);
 
+  const handleMailto = (href: string, accountId?: string): string | null => {
+    if (useMailStore.getState().composer) return "Сначала завершите текущее письмо";
+    if (!accountId || !accounts.some(account => account.id === accountId)) {
+      return "Не удалось определить ящик для отправки письма.";
+    }
+    const draft = mailtoDraft(href, accountId, signaturesQuery.data ?? []);
+    if (!draft) return "Не удалось прочитать адрес или текст почтовой ссылки.";
+    openComposer(draft);
+    return null;
+  };
+
   const handleReply = useCallback(
     (detail: MessageDetail) => {
       if (!activeAccount) return;
@@ -2286,6 +2298,10 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             onOpenQuickActionsManager={openQuickActionsModal}
             isDraftMessage={isDraftMessage}
             onEditDraft={handleEditDraft}
+            onMailto={(href, accountId) => {
+              const problem = handleMailto(href, accountId);
+              if (problem) showToast("error", problem);
+            }}
             onReply={handleReply}
             onForward={handleForward}
             onToggleRead={(id, isRead) => toggleReadMut.mutate({ id, isRead })}
@@ -2317,7 +2333,18 @@ export function App({ readerId = null }: { readerId?: string | null }) {
 
       <Suspense fallback={null}>
         {/* Add / Edit Account Modal */}
-        {previewFile && <AttachmentPreview key={previewFile.id} file={previewFile} initialError={previewError} onClose={() => setPreviewFile(null)} />}
+        {previewFile && (
+          <AttachmentPreview key={previewFile.id} file={previewFile} initialError={previewError}
+            onClose={() => setPreviewFile(null)}
+            onMailto={href => {
+              const accountId = "account_id" in previewFile ? previewFile.account_id
+                : selectedDetail?.header.id === previewFile.message_id ? selectedDetail.header.account_id : undefined;
+              const problem = handleMailto(href, accountId);
+              if (!problem && attachmentsModalOpen) closeAttachmentsModal();
+              return problem;
+            }}
+          />
+        )}
         {accountModalOpen && (
           <AccountModal
             open={accountModalOpen}

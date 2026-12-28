@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
 
+import { bindMailtoLinks } from "../lib/mailto";
 import { buildSafeEmailSrcDoc } from "../lib/htmlSanitizer";
 import { normalizeCid, previewType } from "../lib/attachmentUtils";
 import { mailApi } from "../lib/tauriApi";
@@ -17,6 +18,7 @@ interface SafeHtmlFrameProps {
   highlightTerms?: string[];
   onAllowForMessage: () => void;
   onAllowForSender: () => void;
+  onMailto: (href: string) => void;
   onEscape?: () => void;
 }
 
@@ -31,14 +33,17 @@ export function SafeHtmlFrame({
   highlightTerms = [],
   onAllowForMessage,
   onAllowForSender,
+  onMailto,
   onEscape,
 }: SafeHtmlFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [frameHeight, setFrameHeight] = useState(420);
   const imageUrls = useRef(new Set<string>());
+  const onMailtoRef = useRef(onMailto);
+  onMailtoRef.current = onMailto;
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
-  const frameEscapeCleanupRef = useRef<(() => void) | null>(null);
+  const frameCleanupRef = useRef<(() => void) | null>(null);
 
   const { srcDoc, blockedExternalImages } = useMemo(
     () => buildSafeEmailSrcDoc(html, allowExternalImages, highlightTerms, originalColors),
@@ -59,8 +64,8 @@ export function SafeHtmlFrame({
     }
   };
 
-  const bindFrameEscape = (doc: Document) => {
-    frameEscapeCleanupRef.current?.();
+  const bindFrameEvents = (doc: Document) => {
+    frameCleanupRef.current?.();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
         event.key !== "Escape" ||
@@ -77,8 +82,10 @@ export function SafeHtmlFrame({
       event.preventDefault();
       onEscapeRef.current();
     };
+    const unbindMailto = bindMailtoLinks(doc, href => onMailtoRef.current(href));
     doc.addEventListener("keydown", handleKeyDown);
-    frameEscapeCleanupRef.current = () => {
+    frameCleanupRef.current = () => {
+      unbindMailto();
       doc.removeEventListener("keydown", handleKeyDown);
     };
   };
@@ -92,7 +99,7 @@ export function SafeHtmlFrame({
       return;
     }
     if (!doc) return;
-    bindFrameEscape(doc);
+    bindFrameEvents(doc);
     const pending = new Map<string, Promise<string>>();
     for (const img of Array.from(doc.images)) {
       const src = img.getAttribute("src")?.trim() ?? "";
@@ -133,8 +140,8 @@ export function SafeHtmlFrame({
 
   useEffect(() => {
     return () => {
-      frameEscapeCleanupRef.current?.();
-      frameEscapeCleanupRef.current = null;
+      frameCleanupRef.current?.();
+      frameCleanupRef.current = null;
     };
   }, []);
 

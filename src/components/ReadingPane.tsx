@@ -75,6 +75,7 @@ export interface ReadingPaneProps {
   onOpenQuickActionsManager: () => void;
   isDraftMessage?: boolean;
   onEditDraft?: (detail: MessageDetail) => void;
+  onMailto: (href: string, accountId: string) => void;
   onReply: (detail: MessageDetail) => void;
   onForward: (detail: MessageDetail, asAttachment?: boolean) => void;
   onToggleRead: (messageId: string, nextRead: boolean) => void;
@@ -617,6 +618,7 @@ export function ReadingPane(props: ReadingPaneProps) {
             highlightTerms={highlightTerms}
             onAllowForMessage={() => onAllowImagesForMessage(header.id)}
             onAllowForSender={() => onAllowImagesForSender(senderEmail)}
+            onMailto={href => props.onMailto(href, header.account_id)}
             onEscape={handleFrameEscape}
           />
         ) : hasPlain && decryptedPlain ? (
