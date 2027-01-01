@@ -84,7 +84,41 @@ test("save keeps a clean autosave, flushes later edits once, and reports write f
   }), /не сохранён/);
 });
 
-test("reader stays on its message and the main composer survives navigation", () => {
+test("opening mail waits for draft saving, keeps the last click and preserves edits on failure", async () => {
+  const store = useMailStore.getState();
+  const draft = {
+    mode: "new" as const, accountId: "a", draftId: null, to: "", cc: "", bcc: "",
+    subject: "unsaved", html: "<p>text</p>", inReplyTo: null, references: null,
+  };
+  store.openForReading("original");
+  store.openComposer(draft);
+  store.openForReading("first");
+  const changes = {
+    pending: null, lastId: () => null, dirty: true, hasContent: true,
+    discard: async () => assert.fail("navigation must not discard the draft"),
+  };
+  await assert.rejects(finishDraft("save", { ...changes, save: async () => null }), /не сохранён/);
+  store.cancelReadAfterSave();
+  assert.equal(useMailStore.getState().composer, draft);
+  assert.equal(useMailStore.getState().readAfterSave, null);
+  assert.equal(useMailStore.getState().selectedMessageId, "original");
+
+  store.openForReading("first");
+  let saved!: (id: string) => void;
+  const pending = new Promise<string>(resolve => { saved = resolve; });
+  const closing = finishDraft("save", { ...changes, save: () => pending }).then(store.closeComposer);
+  store.openForReading("second");
+  assert.equal(useMailStore.getState().selectedMessageId, "original");
+  saved("draft");
+  await closing;
+  assert.equal(useMailStore.getState().composer, null);
+  assert.equal(useMailStore.getState().selectedMessageId, "second");
+  assert.equal(useMailStore.getState().selectionAnchorId, "second");
+  assert.equal(useMailStore.getState().readAfterSave, null);
+  store.setSelectedMessage(null);
+});
+
+test("detached readers and notification navigation preserve the current message", () => {
   assert.equal(messageFromWindow("main"), null);
   assert.equal(messageFromWindow("message-a_1-2"), "a_1-2");
   assert.equal(messageFromWindow("message-../xyz"), null);

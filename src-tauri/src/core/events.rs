@@ -42,6 +42,8 @@ pub struct NewMessagesEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueUpdatedEvent {
     pub account_id: String,
+    #[serde(default)]
+    pub released_send_ids: Vec<String>,
     pub pending_count: usize,
     pub in_progress_count: usize,
     pub failed_count: usize,

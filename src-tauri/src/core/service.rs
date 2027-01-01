@@ -77,6 +77,7 @@ use crate::core::db::sync_queue::{
     enqueue_sync_action as db_enqueue_sync_action,
     get_sync_item as db_get_sync_item, list_sync_items as db_list_sync_items,
     recover_interrupted_sync_items as db_recover_interrupted_sync_items,
+    release_undo_sends as db_release_undo_sends,
     supersede_pending_draft_syncs as db_supersede_pending_draft_syncs,
     supersede_pending_set_read as db_supersede_pending_set_read,
 };
@@ -1556,13 +1557,6 @@ impl MailService {
             })
             .await?;
 
-        let action = SyncAction::SendEmail(Box::new(SendEmailPayload {
-            protected_rfc822,
-            email: req.email,
-            draft_message_id: req.draft_message_id,
-            sent_folder_remote,
-            protection: req.protection,
-        }));
         // Start the cancellation window after preparing attachments. Its persisted
         // deadline also drives the countdown in the composer.
         let due = match req.send_at_ts {
@@ -1572,6 +1566,14 @@ impl MailService {
                 (seconds > 0).then(|| now_unix_secs() + i64::from(seconds))
             }
         };
+        let action = SyncAction::SendEmail(Box::new(SendEmailPayload {
+            undo_send: req.send_at_ts.is_none() && due.is_some(),
+            protected_rfc822,
+            email: req.email,
+            draft_message_id: req.draft_message_id,
+            sent_folder_remote,
+            protection: req.protection,
+        }));
         let item = enqueue_action(&self.db, req.account_id.clone(), &action, due).await?;
         self.outbox_changed.send_replace(());
         self.emit_queue_status(&req.account_id, sink).await;
@@ -2198,7 +2200,25 @@ impl MailService {
         result
     }
 
+    /// Explicit sidebar action. Background sync must respect the undo deadline.
     pub async fn process_queue_now(
+        &self,
+        account_id: &str,
+        imap_security: Option<ImapSecurity>,
+        smtp_security: Option<SmtpSecurity>,
+        sink: &dyn SyncEventSink,
+    ) -> CoreResult<QueueRunReport> {
+        let id = account_id.to_owned();
+        let released = self.db.with_tx_async(move |tx| {
+            db_release_undo_sends(tx, &id, now_unix_secs())
+        }).await?;
+        if !released.is_empty() {
+            self.emit_queue_update(account_id, sink, released).await;
+        }
+        self.process_ready_queue(account_id, imap_security, smtp_security, sink).await
+    }
+
+    pub(crate) async fn process_ready_queue(
         &self,
         account_id: &str,
         imap_security: Option<ImapSecurity>,
@@ -2652,9 +2672,19 @@ impl MailService {
     }
 
     async fn emit_queue_status(&self, account_id: &str, sink: &dyn SyncEventSink) {
+        self.emit_queue_update(account_id, sink, Vec::new()).await;
+    }
+
+    async fn emit_queue_update(
+        &self,
+        account_id: &str,
+        sink: &dyn SyncEventSink,
+        released_send_ids: Vec<String>,
+    ) {
         if let Ok(summary) = self.get_sync_status(account_id).await {
             sink.emit_queue_updated(QueueUpdatedEvent {
                 account_id: summary.account_id,
+                released_send_ids,
                 pending_count: summary.pending_count,
                 in_progress_count: summary.in_progress_count,
                 failed_count: summary.failed_count,

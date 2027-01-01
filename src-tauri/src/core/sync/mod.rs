@@ -31,6 +31,9 @@ pub(crate) async fn cache_part(dir: &std::path::Path, data: &[u8]) -> CoreResult
 /// Typed payload for `action_type = "send_email"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendEmailPayload {
+    /// Only the automatic undo window can be skipped. Older rows may be scheduled.
+    #[serde(default)]
+    pub undo_send: bool,
     /// Frozen MIME, encoded once before queueing. The email retains only envelope data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_rfc822: Option<String>,

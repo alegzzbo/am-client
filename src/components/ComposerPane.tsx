@@ -53,6 +53,8 @@ import type {
 } from "../types/mail";
 
 interface ComposerPaneProps {
+  readRequested: boolean;
+  onCancelRead: () => void;
   account: Account;
   smimeCertificates: Array<{
     thumbprint: string;
@@ -88,6 +90,8 @@ const MailSignature = TiptapNode.create({
 });
 
 export function ComposerPane({
+  readRequested,
+  onCancelRead,
   account,
   smimeCertificates,
   draft,
@@ -259,11 +263,26 @@ export function ComposerPane({
       });
       onClose();
     } catch (err) {
+      onCancelRead();
       closingRef.current = false;
       setClosing(false);
       setError(formatCommandError(err));
     }
   };
+
+  useEffect(() => {
+    if (!readRequested || closingRef.current || loadingFiles || !editor || editor.isDestroyed) return;
+    if (sending.current || isSending) {
+      onCancelRead();
+      return;
+    }
+    if ((attachments.length || draft.attachedMessage || draft.bcc.trim() || requestReadReceipt) &&
+        !window.confirm("Вложения, скрытые адресаты и запрос уведомления о прочтении не сохраняются в черновике. Всё равно перейти к другому письму?")) {
+      onCancelRead();
+      return;
+    }
+    void closeEditor("save");
+  }, [readRequested, editor, loadingFiles, isSending, onCancelRead]);
 
   const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   escapeHandlerRef.current = (e: KeyboardEvent) => {

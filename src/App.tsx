@@ -148,6 +148,9 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     threadExpanded,
     composer,
     composerSession,
+    readAfterSave,
+    openForReading: handleSelectMessage,
+    cancelReadAfterSave,
     accountModalOpen,
     editingAccount,
     rulesModalOpen,
@@ -398,8 +401,12 @@ export function App({ readerId = null }: { readerId?: string | null }) {
       onNewMessages: readerId ? undefined : (event) => {
         if (event.account_id === activeMailbox()) scheduleRefresh();
       },
-      onQueueUpdated: readerId ? undefined : (event) => {
-        if (event.account_id === activeMailbox()) void queryClient.invalidateQueries({ queryKey: ["syncStatus"] });
+      onQueueUpdated: (event) => {
+        const state = useMailStore.getState();
+        if (state.pendingUndoSend && event.released_send_ids.includes(state.pendingUndoSend.queueItemId)) {
+          state.setPendingUndoSend(null);
+        }
+        if (!readerId && event.account_id === activeMailbox()) void queryClient.invalidateQueries({ queryKey: ["syncStatus"] });
       },
       onSyncError: readerId ? undefined : (event) => {
         showToast("error", `Ошибка синхронизации: ${event.message}`);
@@ -772,10 +779,14 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     mutationFn: (accountId: string) => mailApi.processQueueNow(accountId),
     onSuccess: (report) => {
       invalidateMailData();
-      showToast(
-        "info",
-        `Очередь обработана: выполнено ${report.completed}, ошибок ${report.failed}`,
-      );
+      if (report.picked_up === 0) {
+        showToast("info", "В очереди нет готовых к выполнению действий");
+      } else if (report.failed || report.rescheduled) {
+        showToast(report.failed ? "error" : "info",
+          `Ошибок ${report.failed}, отложено для повтора ${report.rescheduled}, выполнено ${report.completed}`);
+      } else {
+        showToast("success", `Очередь обработана. Выполнено действий ${report.completed}`);
+      }
     },
     onError: (err) => {
       showToast("error", formatCommandError(err));
@@ -1386,15 +1397,6 @@ export function App({ readerId = null }: { readerId?: string | null }) {
     },
     onError: (err) => showToast("error", formatCommandError(err)),
   });
-
-  const handleSelectMessage = useCallback(
-    (messageId: string) => {
-      // Одиночный клик всегда открывает письмо в текущем окне (3-я колонка).
-      // Новое окно — только по двойному клику (onPopOut в MessageListPane).
-      setSelectedMessage(messageId);
-    },
-    [setSelectedMessage],
-  );
 
   // Composer helpers
   const handleOpenNewCompose = useCallback(() => {
@@ -2132,6 +2134,7 @@ export function App({ readerId = null }: { readerId?: string | null }) {
             ? undefined : activeSyncProgress}
           syncStatus={syncStatusQuery.data}
           isSyncing={syncNowMut.isPending && syncNowMut.variables === activeAccountId}
+          isProcessingQueue={processQueueMut.isPending && processQueueMut.variables === activeAccountId}
           isSending={sendEmailMut.isPending}
           onSelectAccount={setActiveAccount}
           onDropMessages={(raw, folderId) => {
@@ -2261,6 +2264,8 @@ export function App({ readerId = null }: { readerId?: string | null }) {
           >
             <ComposerPane
               key={composerSession}
+              readRequested={Boolean(readAfterSave)}
+              onCancelRead={cancelReadAfterSave}
               account={senderAccount}
               smimeCertificates={smimeCertsQuery.data ?? []}
               draft={composer}

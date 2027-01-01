@@ -260,6 +260,7 @@ impl SmtpClient for MockSmtpClient {
 
 fn sample_send() -> SyncAction {
     SyncAction::SendEmail(Box::new(SendEmailPayload {
+        undo_send: false,
         protected_rfc822: None,
         email: OutgoingEmail {
             from: "sender@example.org".into(),
@@ -279,6 +280,49 @@ fn sample_send() -> SyncAction {
         sent_folder_remote: Some("Sent".into()),
         protection: None,
     }))
+}
+
+#[tokio::test]
+async fn manual_send_skips_only_the_current_accounts_undo_window() {
+    use crate::core::db::sync_queue::{mark_retry_or_failed, release_undo_sends};
+
+    let db = Database::open_in_memory().expect("db");
+    let account = create_test_account(&db, "sender@example.org");
+    let other = create_test_account(&db, "other@example.org");
+    let mut automatic = sample_send();
+    if let SyncAction::SendEmail(payload) = &mut automatic {
+        payload.undo_send = true;
+    }
+    let pending = enqueue_action(&db, &account, &automatic, Some(107)).await.expect("undo");
+    let scheduled = enqueue_action(&db, &account, &sample_send(), Some(107)).await.expect("scheduled");
+    let unrelated = enqueue_action(&db, &other, &automatic, Some(107)).await.expect("other account");
+    let retry = enqueue_action(&db, &account, &automatic, Some(107)).await.expect("retry");
+    db.with_tx(|tx| mark_retry_or_failed(tx, &retry.id, "offline", Some(107), 3))
+        .expect("defer");
+
+    let smtp = MockSmtpClient::default();
+    let mut imap = MockImapClient::default();
+    let options = QueueProcessOptions { now_ts: 100, batch_size: 10 };
+    let before = process_account_queue_once(
+        &db, &account, &mut imap, &smtp, None, options, BackoffConfig::default(),
+    ).await.expect("background");
+    assert_eq!(before.picked_up, 0);
+
+    db.with_tx(|tx| {
+        assert_eq!(release_undo_sends(tx, &account, 100)?, vec![pending.id.clone()]);
+        assert!(release_undo_sends(tx, &account, 100)?.is_empty());
+        for item in [&scheduled, &unrelated, &retry] {
+            assert_eq!(get_sync_item(tx, &item.id)?.next_retry_at, Some(107));
+        }
+        Ok(())
+    }).expect("release once");
+    for completed in [1, 0] {
+        let report = process_account_queue_once(
+            &db, &account, &mut imap, &smtp, None, options, BackoffConfig::default(),
+        ).await.expect("manual");
+        assert_eq!(report.completed, completed);
+    }
+    assert_eq!(smtp.sent_count(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -782,6 +826,7 @@ async fn sync_queue_worker_executes_actions_retries_with_backoff_and_fails_on_li
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            undo_send: false,
             protected_rfc822: None,
             email: OutgoingEmail {
                 from: "worker@company.ru".to_owned(),
@@ -1300,6 +1345,7 @@ async fn real_lettre_smtp_client_sends_to_local_loopback_smtp_server() {
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            undo_send: false,
             protected_rfc822: None,
             email: OutgoingEmail {
                 from: "Sender <sender@local.test>".to_owned(),
@@ -1690,6 +1736,7 @@ async fn sent_folder_ranking_and_live_queue_resolution_prefer_outlook_sent() {
     .expect("resolve sent folder from sqlite");
 
     let send_without_hint = SyncAction::SendEmail(Box::new(SendEmailPayload {
+        undo_send: false,
         protected_rfc822: None,
         email: OutgoingEmail {
             from: "outlook@company.ru".to_owned(),
@@ -2003,6 +2050,7 @@ async fn draft_sync_appends_to_outlook_drafts_reconciles_updates_and_deletes_on_
         &db,
         &account_id,
         &SyncAction::SendEmail(Box::new(SendEmailPayload {
+            undo_send: false,
             protected_rfc822: None,
             email: OutgoingEmail {
                 from: "draftuser@company.ru".to_owned(),

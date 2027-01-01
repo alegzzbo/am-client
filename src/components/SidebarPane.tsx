@@ -50,6 +50,7 @@ interface SidebarPaneProps {
   syncProgress?: SyncProgressEvent;
   syncStatus?: SyncStatusSummary;
   isSyncing: boolean;
+  isProcessingQueue: boolean;
   isSending?: boolean;
   onSelectAccount: (accountId: string) => void;
   onSelectFolder: (folderId: string) => void;
@@ -129,6 +130,7 @@ export function SidebarPane({
   syncProgress,
   syncStatus,
   isSyncing,
+  isProcessingQueue,
   isSending = false,
   onSelectAccount,
   onSelectFolder,
@@ -681,9 +683,10 @@ export function SidebarPane({
                 <button
                   type="button"
                   onClick={onProcessQueue}
-                  className="font-medium text-blue-400 hover:text-blue-300"
+                  disabled={isProcessingQueue}
+                  className="font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
                 >
-                  Отправить
+                  {isProcessingQueue ? "Отправка…" : "Отправить"}
                 </button>
               </div>
               {syncStatus.failed_count > 0 && syncStatus.last_error && (

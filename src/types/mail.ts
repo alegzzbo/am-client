@@ -427,6 +427,7 @@ export interface NewMessagesEvent {
 
 export interface QueueUpdatedEvent {
   account_id: string;
+  released_send_ids: string[];
   pending_count: number;
   in_progress_count: number;
   failed_count: number;

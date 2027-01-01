@@ -268,7 +268,7 @@ pub fn spawn_background_workers_on(
                             break;
                         }
                         if let Err(err) = service
-                            .process_queue_now(&acc_id, None, None, sink.as_ref())
+                            .process_ready_queue(&acc_id, None, None, sink.as_ref())
                             .await
                         {
                             debug!(account_id = %acc_id, error = %err, "background queue drain deferred");

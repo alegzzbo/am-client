@@ -54,6 +54,7 @@ interface MailUiState {
   threadExpanded: boolean;
 
   composer: ComposerDraft | null;
+  readAfterSave: string | null;
   cancelledDrafts: ComposerDraft[];
   composerSession: number;
   accountModalOpen: boolean;
@@ -88,6 +89,8 @@ interface MailUiState {
   toggleThreadExpanded: () => void;
 
   openComposer: (draft: ComposerDraft) => void;
+  openForReading: (messageId: string) => void;
+  cancelReadAfterSave: () => void;
   restoreCancelledDraft: (draft: ComposerDraft) => void;
   updateComposer: (patch: Partial<ComposerDraft>) => void;
   closeComposer: () => void;
@@ -135,6 +138,7 @@ export const useMailStore = create<MailUiState>((set) => ({
   threadExpanded: readStoredBool(THREAD_EXPANDED_STORAGE_KEY, false),
 
   composer: null,
+  readAfterSave: null,
   cancelledDrafts: [],
   composerSession: 0,
   accountModalOpen: false,
@@ -159,6 +163,7 @@ export const useMailStore = create<MailUiState>((set) => ({
   setActiveAccount: (accountId) =>
     set({
       activeAccountId: accountId,
+      readAfterSave: null,
       activeFolderId: null,
       selectedMessageId: null,
       selectedMessageIds: [],
@@ -168,6 +173,7 @@ export const useMailStore = create<MailUiState>((set) => ({
   setActiveFolder: (folderId) =>
     set({
       activeFolderId: folderId,
+      readAfterSave: null,
       selectedMessageId: null,
       selectedMessageIds: [],
       selectionAnchorId: null,
@@ -215,8 +221,15 @@ export const useMailStore = create<MailUiState>((set) => ({
     }),
 
   openComposer: (composer) => set((state) => ({
-    composer, composerSession: state.composerSession + 1,
+    composer, readAfterSave: null, composerSession: state.composerSession + 1,
   })),
+
+  // Don't select (and mark read) a hidden message until the editor saves successfully.
+  openForReading: (messageId) => set((state) => state.composer
+    ? { readAfterSave: messageId }
+    : { selectedMessageId: messageId, selectionAnchorId: messageId }),
+
+  cancelReadAfterSave: () => set({ readAfterSave: null }),
 
   updateComposer: (patch) =>
     set((state) => ({
@@ -229,8 +242,12 @@ export const useMailStore = create<MailUiState>((set) => ({
 
   closeComposer: () => set((state) => {
     const [next, ...rest] = state.cancelledDrafts;
-    return next
-      ? { composer: next, cancelledDrafts: rest, composerSession: state.composerSession + 1 }
+    if (next) {
+      return { composer: next, cancelledDrafts: rest, composerSession: state.composerSession + 1, readAfterSave: null };
+    }
+    const id = state.readAfterSave;
+    return id
+      ? { composer: null, readAfterSave: null, selectedMessageId: id, selectionAnchorId: id }
       : { composer: null };
   }),
 

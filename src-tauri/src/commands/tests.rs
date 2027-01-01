@@ -1064,6 +1064,9 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
         )
         .await
         .expect("enqueue send 1");
+    let scheduled: crate::core::sync::SendEmailPayload =
+        serde_json::from_str(&queued1.payload_json).expect("scheduled payload");
+    assert!(!scheduled.undo_send);
 
     let cancel_ok = service
         .cancel_pending_send(&queued1.id, &NoopEventSink)
@@ -1106,6 +1109,9 @@ async fn tags_cyrillic_search_saved_searches_bulk_actions_and_undo_send() {
         )
         .await
         .expect("enqueue send 2");
+    let automatic: crate::core::sync::SendEmailPayload =
+        serde_json::from_str(&queued2.payload_json).expect("undo payload");
+    assert!(automatic.undo_send);
     db.with_tx(|tx| {
         assert!(queued2.next_retry_at.is_some());
         mark_in_progress(tx, &queued2.id)?;

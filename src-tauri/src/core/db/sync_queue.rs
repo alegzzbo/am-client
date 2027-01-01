@@ -68,6 +68,19 @@ pub fn get_sync_item(conn: &Connection, id: &str) -> CoreResult<SyncQueueItem> {
         .ok_or_else(|| CoreError::NotFound(format!("sync_queue item {id}")))
 }
 
+/// End only the first, automatic undo delay. Keep scheduled mail and retry backoff intact.
+pub fn release_undo_sends(conn: &Connection, account_id: &str, now_ts: i64) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "UPDATE sync_queue SET next_retry_at = NULL
+         WHERE account_id = ?1 AND status = 'pending' AND action_type = 'send_email'
+           AND retry_count = 0 AND next_retry_at > ?2
+           AND json_extract(payload_json, '$.undo_send') = 1
+         RETURNING id",
+    )?;
+    let ids = stmt.query_map(params![account_id, now_ts], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
 pub fn fetch_ready_sync_items(
     conn: &Connection,
     account_id: &str,
@@ -82,7 +95,7 @@ pub fn fetch_ready_sync_items(
          WHERE account_id = ?1
            AND status = 'pending'
            AND (next_retry_at IS NULL OR next_retry_at <= ?2)
-         ORDER BY created_at ASC, rowid ASC
+         ORDER BY (action_type = 'send_email') DESC, created_at ASC, rowid ASC
          LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
